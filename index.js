@@ -93,6 +93,64 @@ const client = new Client({
 client.once(Events.ClientReady, async c => {
   console.log(`ログイン: ${c.user.tag}`);
 
-  // スラッシュコマンド /実績 を自動登録
   const command = new SlashCommandBuilder()
-    .setName('
+    .setName('実績')
+    .setDescription('販売実績をランダムに表示します');
+
+  try {
+    await c.application.commands.set([command]);
+    console.log('スラッシュコマンド /実績 を登録しました');
+  } catch (err) {
+    console.error('コマンド登録エラー:', err);
+  }
+});
+
+client.on(Events.InteractionCreate, async interaction => {
+  if (!interaction.isChatInputCommand()) return;
+  if (interaction.commandName !== '実績') return;
+
+  await interaction.deferReply();
+
+  const p = pick(PRODUCTS);
+  const rating = pick([5, 5, 5, 4, 4]);
+  const price = Math.floor(Math.random() * 29 + 1) * 100;
+
+  let buyer = interaction.user;
+  try {
+    const members = await interaction.guild.members.fetch();
+    const pool = [...members.values()].filter(m => !m.user.bot);
+    if (pool.length) buyer = pick(pool);
+  } catch {}
+
+  const stars = '★'.repeat(rating) + '☆'.repeat(5 - rating);
+  const time = new Date().toLocaleTimeString('ja-JP', {
+    timeZone: 'Asia/Tokyo',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  const embed = new EmbedBuilder()
+    .setColor(0xF1C40F)
+    .setTitle('💰 販売実績')
+    .addFields(
+      { name: 'サーバー', value: interaction.guild.name, inline: false },
+      { name: '購入者', value: `<@${buyer.id}>`, inline: false },
+      { name: '商品', value: p.name, inline: false },
+      { name: '金額', value: `¥${price.toLocaleString('ja-JP')}`, inline: false },
+      { name: 'レビュー', value: `${stars}\n${pick(p.reviews)}`, inline: false },
+    )
+    .setFooter({ text: `全サーバーの販売実績 | 今日 ${time}` });
+
+  const payload = { embeds: [embed] };
+
+  if (FILES.length > 0) {
+    const imgName = pick(FILES);
+    embed.setThumbnail(`attachment://${imgName}`);
+    const file = new AttachmentBuilder(await readFile(`./images/${imgName}`), { name: imgName });
+    payload.files = [file];
+  }
+
+  await interaction.editReply(payload);
+});
+
+client.login(TOKEN);
