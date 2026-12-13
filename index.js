@@ -84,17 +84,47 @@ try {
   console.log('images フォルダが無い（画像なしで動作します）');
 }
 
-// 実績を1件作成してチャンネルに送信する共通関数
-async function sendAchievement(channel, fallbackUser) {
-  const p = pick(PRODUCTS);
-  const rating = pick([5, 5, 5, 4, 4]);
+// 連続被り防止用の履歴（直近2件）
+let recentProducts = [];
+let recentBuyers = [];
 
-  let buyer = fallbackUser;
-  try {
-    const members = await channel.guild.members.fetch();
-    const pool = [...members.values()].filter(m => !m.user.bot);
-    if (pool.length) buyer = pick(pool);
-  } catch {}
+function pickWithoutRecent(list, recentList, getKey) {
+  const filtered = list.filter(item => !recentList.includes(getKey(item)));
+  const pool = filtered.length > 0 ? filtered : list;
+  return pick(pool);
+}
+
+// 実績を作成して送信する共通関数（カスタム指定にも対応）
+async function sendAchievement(channel, fallbackUser, custom = null) {
+  let productName;
+  let reviewText;
+  let rating;
+  let buyerId;
+
+  if (custom) {
+    productName = custom.productName;
+    reviewText = custom.reviewText;
+    rating = custom.rating;
+    buyerId = custom.buyerId;
+  } else {
+    const p = pickWithoutRecent(PRODUCTS, recentProducts, item => item.name);
+    recentProducts = [p.name, ...recentProducts].slice(0, 2);
+
+    productName = p.name;
+    reviewText = pick(p.reviews);
+    rating = pick([5, 5, 5, 4, 4]);
+
+    let buyer = fallbackUser;
+    try {
+      const members = await channel.guild.members.fetch();
+      const pool = [...members.values()].filter(m => !m.user.bot);
+      if (pool.length) {
+        buyer = pickWithoutRecent(pool, recentBuyers, m => m.id);
+      }
+    } catch {}
+    buyerId = buyer.id;
+    recentBuyers = [buyerId, ...recentBuyers].slice(0, 2);
+  }
 
   const stars = '★'.repeat(rating) + '☆'.repeat(5 - rating);
   const time = new Date().toLocaleTimeString('ja-JP', {
@@ -108,9 +138,9 @@ async function sendAchievement(channel, fallbackUser) {
     .setTitle('💰 販売実績')
     .addFields(
       { name: 'サーバー', value: channel.guild.name, inline: false },
-      { name: '購入者', value: `<@${buyer.id}>`, inline: false },
-      { name: '商品', value: p.name, inline: false },
-      { name: 'レビュー', value: `${stars}\n${pick(p.reviews)}`, inline: false },
+      { name: '購入者', value: `<@${buyerId}>`, inline: false },
+      { name: '商品', value: productName, inline: false },
+      { name: 'レビュー', value: `${stars}\n${reviewText}`, inline: false },
     )
     .setFooter({ text: `全サーバーの販売実績 | 今日 ${time}` });
 
@@ -124,6 +154,32 @@ async function sendAchievement(channel, fallbackUser) {
   }
 
   await channel.send(payload);
+}
+
+// 24時間以内で「日本時間 1:00〜9:00 の深夜帯」を除いたランダムな遅延時間を生成
+function generateActiveDelays(count) {
+  const now = Date.now();
+  const validDelays = [];
+  let attempts = 0;
+
+  while (validDelays.length < count && attempts < 5000) {
+    attempts++;
+    const delay = Math.floor(Math.random() * 24 * 60 * 60 * 1000);
+    const targetDate = new Date(now + delay);
+    const jstHour = Number(
+      targetDate.toLocaleString('en-US', {
+        timeZone: 'Asia/Tokyo',
+        hour: 'numeric',
+        hour12: false,
+      })
+    );
+    // 深夜1時〜8時59分（jstHourが1〜8）は除外し、9:00〜翌0:59のみ採用
+    if (jstHour >= 9 || jstHour === 0) {
+      validDelays.push(delay);
+    }
+  }
+
+  return validDelays.sort((a, b) => a - b);
 }
 
 // 自動送信のタイマー管理
@@ -150,10 +206,42 @@ client.once(Events.ClientReady, async c => {
       .setDescription('販売実績を今すぐ1回ランダムに表示します'),
     new SlashCommandBuilder()
       .setName('実績自動')
-      .setDescription('24時間以内にランダムなタイミングで48回自動送信します'),
+      .setDescription('24時間以内（深夜1時〜朝9時を除く）にランダムで48回自動送信します'),
     new SlashCommandBuilder()
       .setName('実績停止')
       .setDescription('予約中の自動送信をすべて停止します'),
+    new SlashCommandBuilder()
+      .setName('実績指定')
+      .setDescription('商品・購入者・レビューを指定して実績を投稿します')
+      .addStringOption(opt =>
+        opt
+          .setName('商品')
+          .setDescription('商品名を選択してください')
+          .setRequired(true)
+          .addChoices(
+            ...PRODUCTS.map(p => ({ name: p.name, value: p.name }))
+          )
+      )
+      .addUserOption(opt =>
+        opt
+          .setName('購入者')
+          .setDescription('購入者を選択してください')
+          .setRequired(true)
+      )
+      .addStringOption(opt =>
+        opt
+          .setName('レビュー')
+          .setDescription('レビュー内容を入力してください')
+          .setRequired(true)
+      )
+      .addIntegerOption(opt =>
+        opt
+          .setName('星')
+          .setDescription('評価（1〜5、未指定なら5）')
+          .setMinValue(1)
+          .setMaxValue(5)
+          .setRequired(false)
+      ),
   ];
 
   try {
@@ -175,19 +263,14 @@ client.on(Events.InteractionCreate, async interaction => {
     return;
   }
 
-  // 2. 24時間以内に48回ランダム送信
+  // 2. 24時間以内に48回ランダム送信（深夜帯除外）
   if (interaction.commandName === '実績自動') {
     clearAllTimers();
 
     const COUNT = 48;
-    const DURATION_MS = 24 * 60 * 60 * 1000; // 24時間
     const channel = interaction.channel;
     const user = interaction.user;
-
-    // 0〜24時間の間でランダムな48個の遅延時間（ミリ秒）を生成
-    const delays = Array.from({ length: COUNT }, () =>
-      Math.floor(Math.random() * DURATION_MS)
-    ).sort((a, b) => a - b);
+    const delays = generateActiveDelays(COUNT);
 
     for (const delay of delays) {
       const timer = setTimeout(async () => {
@@ -204,7 +287,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
     const firstMin = Math.round(delays[0] / 60000);
     await interaction.reply({
-      content: `✅ このチャンネルで **24時間以内にランダムで${COUNT}回** の自動送信を開始しました！（1回目は約${firstMin}分後に送信されます）\n※止める場合は \`/実績停止\` を実行してください。`,
+      content: `✅ このチャンネルで **24時間以内（深夜1時〜朝9時を除く）にランダムで${delays.length}回** の自動送信を開始しました！（1回目は約${firstMin}分後に送信されます）\n※止める場合は \`/実績停止\` を実行してください。`,
       flags: MessageFlags.Ephemeral,
     });
     return;
@@ -220,6 +303,26 @@ client.on(Events.InteractionCreate, async interaction => {
         : '現在予約されている自動送信はありません。',
       flags: MessageFlags.Ephemeral,
     });
+    return;
+  }
+
+  // 4. 内容を指定して投稿
+  if (interaction.commandName === '実績指定') {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    const productName = interaction.options.getString('商品');
+    const buyer = interaction.options.getUser('購入者');
+    const reviewText = interaction.options.getString('レビュー');
+    const rating = interaction.options.getInteger('星') ?? 5;
+
+    await sendAchievement(interaction.channel, interaction.user, {
+      productName,
+      buyerId: buyer.id,
+      reviewText,
+      rating,
+    });
+
+    await interaction.deleteReply();
   }
 });
 
