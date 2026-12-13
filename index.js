@@ -113,7 +113,6 @@ client.on(Events.InteractionCreate, async interaction => {
 
   const p = pick(PRODUCTS);
   const rating = pick([5, 5, 5, 4, 4]);
-  const price = Math.floor(Math.random() * 29 + 1) * 100;
 
   let buyer = interaction.user;
   try {
@@ -136,7 +135,6 @@ client.on(Events.InteractionCreate, async interaction => {
       { name: 'サーバー', value: interaction.guild.name, inline: false },
       { name: '購入者', value: `<@${buyer.id}>`, inline: false },
       { name: '商品', value: p.name, inline: false },
-      { name: '金額', value: `¥${price.toLocaleString('ja-JP')}`, inline: false },
       { name: 'レビュー', value: `${stars}\n${pick(p.reviews)}`, inline: false },
     )
     .setFooter({ text: `全サーバーの販売実績 | 今日 ${time}` });
