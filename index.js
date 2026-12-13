@@ -84,40 +84,14 @@ try {
   console.log('images フォルダが無い（画像なしで動作します）');
 }
 
-const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMembers,
-  ],
-});
-
-client.once(Events.ClientReady, async c => {
-  console.log(`ログイン: ${c.user.tag}`);
-
-  const command = new SlashCommandBuilder()
-    .setName('実績')
-    .setDescription('販売実績をランダムに表示します');
-
-  try {
-    await c.application.commands.set([command]);
-    console.log('スラッシュコマンド /実績 を登録しました');
-  } catch (err) {
-    console.error('コマンド登録エラー:', err);
-  }
-});
-
-client.on(Events.InteractionCreate, async interaction => {
-  if (!interaction.isChatInputCommand()) return;
-  if (interaction.commandName !== '実績') return;
-
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
+// 実績を1件作成してチャンネルに送信する共通関数
+async function sendAchievement(channel, fallbackUser) {
   const p = pick(PRODUCTS);
   const rating = pick([5, 5, 5, 4, 4]);
 
-  let buyer = interaction.user;
+  let buyer = fallbackUser;
   try {
-    const members = await interaction.guild.members.fetch();
+    const members = await channel.guild.members.fetch();
     const pool = [...members.values()].filter(m => !m.user.bot);
     if (pool.length) buyer = pick(pool);
   } catch {}
@@ -133,7 +107,7 @@ client.on(Events.InteractionCreate, async interaction => {
     .setColor(0xF1C40F)
     .setTitle('💰 販売実績')
     .addFields(
-      { name: 'サーバー', value: interaction.guild.name, inline: false },
+      { name: 'サーバー', value: channel.guild.name, inline: false },
       { name: '購入者', value: `<@${buyer.id}>`, inline: false },
       { name: '商品', value: p.name, inline: false },
       { name: 'レビュー', value: `${stars}\n${pick(p.reviews)}`, inline: false },
@@ -149,8 +123,104 @@ client.on(Events.InteractionCreate, async interaction => {
     payload.files = [file];
   }
 
-  await interaction.channel.send(payload);
-  await interaction.deleteReply();
+  await channel.send(payload);
+}
+
+// 自動送信のタイマー管理
+let scheduledTimers = [];
+
+function clearAllTimers() {
+  for (const t of scheduledTimers) clearTimeout(t);
+  scheduledTimers = [];
+}
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+  ],
+});
+
+client.once(Events.ClientReady, async c => {
+  console.log(`ログイン: ${c.user.tag}`);
+
+  const commands = [
+    new SlashCommandBuilder()
+      .setName('実績')
+      .setDescription('販売実績を今すぐ1回ランダムに表示します'),
+    new SlashCommandBuilder()
+      .setName('実績自動')
+      .setDescription('24時間以内にランダムなタイミングで48回自動送信します'),
+    new SlashCommandBuilder()
+      .setName('実績停止')
+      .setDescription('予約中の自動送信をすべて停止します'),
+  ];
+
+  try {
+    await c.application.commands.set(commands);
+    console.log('スラッシュコマンドを登録しました');
+  } catch (err) {
+    console.error('コマンド登録エラー:', err);
+  }
+});
+
+client.on(Events.InteractionCreate, async interaction => {
+  if (!interaction.isChatInputCommand()) return;
+
+  // 1. 今すぐ1回送信
+  if (interaction.commandName === '実績') {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    await sendAchievement(interaction.channel, interaction.user);
+    await interaction.deleteReply();
+    return;
+  }
+
+  // 2. 24時間以内に48回ランダム送信
+  if (interaction.commandName === '実績自動') {
+    clearAllTimers();
+
+    const COUNT = 48;
+    const DURATION_MS = 24 * 60 * 60 * 1000; // 24時間
+    const channel = interaction.channel;
+    const user = interaction.user;
+
+    // 0〜24時間の間でランダムな48個の遅延時間（ミリ秒）を生成
+    const delays = Array.from({ length: COUNT }, () =>
+      Math.floor(Math.random() * DURATION_MS)
+    ).sort((a, b) => a - b);
+
+    for (const delay of delays) {
+      const timer = setTimeout(async () => {
+        try {
+          await sendAchievement(channel, user);
+        } catch (err) {
+          console.error('自動送信エラー:', err);
+        } finally {
+          scheduledTimers = scheduledTimers.filter(t => t !== timer);
+        }
+      }, delay);
+      scheduledTimers.push(timer);
+    }
+
+    const firstMin = Math.round(delays[0] / 60000);
+    await interaction.reply({
+      content: `✅ このチャンネルで **24時間以内にランダムで${COUNT}回** の自動送信を開始しました！（1回目は約${firstMin}分後に送信されます）\n※止める場合は \`/実績停止\` を実行してください。`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  // 3. 自動送信を停止
+  if (interaction.commandName === '実績停止') {
+    const remaining = scheduledTimers.length;
+    clearAllTimers();
+    await interaction.reply({
+      content: remaining > 0
+        ? `🛑 残り **${remaining}回** の自動送信予約をすべて停止しました。`
+        : '現在予約されている自動送信はありません。',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
 });
 
 client.login(TOKEN);
