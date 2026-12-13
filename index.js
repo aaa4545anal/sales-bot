@@ -7,6 +7,7 @@ import {
   EmbedBuilder,
   AttachmentBuilder,
   SlashCommandBuilder,
+  MessageFlags,
 } from 'discord.js';
 
 const TOKEN = process.env.TOKEN;
@@ -109,7 +110,7 @@ client.on(Events.InteractionCreate, async interaction => {
   if (!interaction.isChatInputCommand()) return;
   if (interaction.commandName !== '実績') return;
 
-  await interaction.deferReply();
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   const p = pick(PRODUCTS);
   const rating = pick([5, 5, 5, 4, 4]);
@@ -148,7 +149,8 @@ client.on(Events.InteractionCreate, async interaction => {
     payload.files = [file];
   }
 
-  await interaction.editReply(payload);
+  await interaction.channel.send(payload);
+  await interaction.deleteReply();
 });
 
 client.login(TOKEN);
