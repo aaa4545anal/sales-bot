@@ -573,9 +573,9 @@ function buildTicketModal(categoryType, parentCategoryId = 'none') {
 function buildEscrowStatusEmbed(escrow) {
   const stepDescriptions = {
     1: '① 買い手がチケットを作成しました。\n👉 **仲介オーナー（スタッフ）** は下の「🙋 仲介を受け取る」ボタンを押してください。',
-    2: '② オーナーが仲介を受け取りました！\n👉 **売り手** は下の「🔐 メアド・パスをオーナーへ提出」からログイン情報を送り、さらにこのチャンネルに **「ゲームからのログアウト動画」** と **「ゲーム削除動画」** の2本を投稿してください。\n👉 確認後、**オーナー** が「🎬 提出・動画確認完了」を押してください。',
+    2: '② オーナーが仲介を受け取りました！\n👉 **売り手** は下の「🔐 メアド・パス＆動画2本をオーナーへ提出」から、**メアド・パスワード・ログアウト動画・ゲーム削除動画** を一括提出してください。\n👉 確認後、**オーナー** が「🎬 提出・動画確認完了」を押してください。',
     3: '③ オーナーがアカウント情報＆動画2本を確認しました！\n👉 **買い手** は売り手へお支払い（送金）を行ってください。\n👉 着金確認後、**売り手 または オーナー** が「💴 入金確認完了」を押してください。',
-    4: '④ 売り手への入金が確認されました！\n👉 **オーナー** は「📦 買い手へアカウント情報を引き渡す」を押して買い手へメアド・パスワードを渡してください。',
+    4: '④ 売り手への入金が確認されました！\n👉 **オーナー** は「📦 買い手へアカウント情報を引き渡す」を押して買い手へアカウント情報を渡してください。',
     5: '⑤ 買い手へのアカウント引き渡しが完了しました！\n👉 **買い手** は「✍️ 実績レビューを記入する」ボタンから感想の投稿をお願いします。',
   };
 
@@ -586,6 +586,8 @@ function buildEscrowStatusEmbed(escrow) {
     4: 'STEP 4 / 5：オーナー → 買い手へ引き渡し待ち',
     5: 'STEP 5 / 5：仲介取引完了！',
   };
+
+  const videoCount = Array.isArray(escrow.videoUrls) ? escrow.videoUrls.length : 0;
 
   return new EmbedBuilder()
     .setColor(escrow.step === 5 ? 0x2ECC71 : 0xF1C40F)
@@ -599,7 +601,7 @@ function buildEscrowStatusEmbed(escrow) {
       { name: '💰 金額・支払方法', value: escrow.priceInfo, inline: true },
       {
         name: '📋 提出状況',
-        value: `メアド・パス: ${escrow.credentialsSubmitted ? '✅ オーナー提出済み（非公開保管中）' : '⬜ 未提出'}`,
+        value: `メアド・パス: ${escrow.credentialsSubmitted ? '✅ オーナー提出済み（非公開保管中）' : '⬜ 未提出'} / 提出動画: **${videoCount}本**`,
         inline: false,
       }
     )
@@ -620,7 +622,7 @@ function buildEscrowButtons(guildId, channelId, escrow) {
     row1.addComponents(
       new ButtonBuilder()
         .setCustomId(`escrow_submit_cred:${channelId}`)
-        .setLabel('🔐 メアド・パスをオーナーへ提出（売り手用）')
+        .setLabel('🔐 メアド・パス＆動画2本を提出（売り手用）')
         .setStyle(ButtonStyle.Success),
       new ButtonBuilder()
         .setCustomId(`escrow_verify_media:${channelId}`)
@@ -1388,7 +1390,6 @@ client.on(Events.InteractionCreate, async interaction => {
       const itemName = interaction.fields.getTextInputValue('escrow_item').trim();
       const priceInfo = interaction.fields.getTextInputValue('escrow_price').trim();
 
-      // 売り手の特定（ID数字またはユーザー名からサーバーメンバーを検索）
       let sellerMember = null;
       const numericId = sellerRaw.replace(/[^0-9]/g, '');
       if (numericId.length >= 17) {
@@ -1418,7 +1419,7 @@ client.on(Events.InteractionCreate, async interaction => {
         },
         {
           id: client.user.id,
-          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels],
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ReadMessageHistory],
         },
       ];
       if (sellerMember) {
@@ -1458,6 +1459,7 @@ client.on(Events.InteractionCreate, async interaction => {
         email: '',
         password: '',
         note: '',
+        videoUrls: [],
       };
       data.escrows[ch.id] = escrow;
       await saveGuildData(guild);
@@ -1477,7 +1479,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 2. 売り手がオーナーへメアド・パスワードを秘密提出するモーダル
+    // 2. 売り手がオーナーへメアド・パスワード＋動画2本を秘密提出するモーダル
     if (interaction.customId.startsWith('escrow_cred_modal:')) {
       const chId = interaction.customId.split(':')[1];
       const escrow = data.escrows[chId];
@@ -1489,11 +1491,14 @@ client.on(Events.InteractionCreate, async interaction => {
       const email = interaction.fields.getTextInputValue('cred_email').trim();
       const password = interaction.fields.getTextInputValue('cred_password').trim();
       const note = (interaction.fields.getTextInputValue('cred_note') || '').trim();
+      const uploadedVideos = interaction.fields.getUploadedFiles('cred_videos');
+      const videoList = uploadedVideos ? [...uploadedVideos.values()] : [];
 
       escrow.credentialsSubmitted = true;
       escrow.email = email;
       escrow.password = password;
       escrow.note = note;
+      escrow.videoUrls = videoList.map(v => ({ name: v.name || '動画', url: v.url }));
       if (!escrow.sellerId) escrow.sellerId = interaction.user.id;
       await saveGuildData(guild);
 
@@ -1506,20 +1511,26 @@ client.on(Events.InteractionCreate, async interaction => {
         });
       } catch {}
 
-      // オーナー（担当スタッフ）のDMへ即座に秘密送信（買い手には見えない）
+      // オーナー（担当スタッフ）のDMへ即座に秘密送信（メアド・パス＋動画リンク）
       let dmSent = false;
       if (escrow.ownerId) {
         try {
           const ownerUser = await client.users.fetch(escrow.ownerId);
+          const videoText =
+            escrow.videoUrls.length > 0
+              ? escrow.videoUrls.map((v, idx) => `${idx + 1}. [${v.name}](${v.url})`).join('\n')
+              : '（モーダルでの動画添付なし・チャンネル投稿を確認）';
+
           const secretEmbed = new EmbedBuilder()
             .setColor(0xE67E22)
-            .setTitle(`🔐 仲介アカウント情報提出（#${interaction.channel.name}）`)
-            .setDescription('売り手からアカウント情報が提出されました。チャンネルで動画2本（ログアウト動画・削除動画）を確認後、「提出・動画確認完了」を押してください。')
+            .setTitle(`🔐 仲介アカウント情報＆動画提出（#${interaction.channel.name}）`)
+            .setDescription('売り手からアカウント情報と確認動画が提出されました。内容を確認後、チケット内の「🎬 提出・動画確認完了」を押してください。')
             .addFields(
               { name: '売り手', value: `<@${interaction.user.id}>`, inline: true },
               { name: '買い手', value: `<@${escrow.buyerId}>`, inline: true },
               { name: 'メールアドレス / ID', value: `\`\`\`${email}\`\`\``, inline: false },
               { name: 'パスワード', value: `\`\`\`${password}\`\`\``, inline: false },
+              { name: '提出された動画（ログアウト・削除動画）', value: videoText, inline: false },
               { name: '引き継ぎ補足', value: note || 'なし', inline: false }
             );
           await ownerUser.send({ embeds: [secretEmbed] });
@@ -1527,16 +1538,17 @@ client.on(Events.InteractionCreate, async interaction => {
         } catch {}
       }
 
+      const ownerPing = escrow.ownerId ? `<@${escrow.ownerId}>` : 'オーナー';
       await interaction.channel.send({
         content:
-          `🔐 <@${interaction.user.id}>（売り手）が **メールアドレス・パスワードをオーナーへ提出完了** しました！\n` +
-          `続けてこのチャンネルに **① ゲームからのログアウト動画** と **② ゲーム削除動画** の2本を送信してください。`,
+          `🔐 <@${interaction.user.id}>（売り手）が **メールアドレス・パスワード・確認動画（${escrow.videoUrls.length}本）** をオーナーへ提出完了しました！\n` +
+          `👉 ${ownerPing} は提出内容・動画を確認のうえ、上の **「🎬 提出・動画確認完了」** ボタンを押してください。`,
       });
 
       await interaction.reply({
         content: dmSent
-          ? '✅ メアド・パスワードをオーナーのDMへ安全に送信しました！（買い手にはまだ公開されません）\n続けてチャンネルにログアウト動画・ゲーム削除動画を投稿してください。'
-          : '✅ メアド・パスワードをBotに安全に保管しました！（オーナーが引き渡しボタンを押すまで買い手には公開されません）\n続けてチャンネルにログアウト動画・ゲーム削除動画を投稿してください。',
+          ? `✅ メアド・パスワード・動画（${escrow.videoUrls.length}本）をオーナーのDMへ安全に送信しました！（買い手にはまだ公開されません）`
+          : `✅ メアド・パスワード・動画（${escrow.videoUrls.length}本）をBotに安全に保管しました！（オーナーが引き渡しボタンを押すまで買い手には公開されません）`,
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -1558,7 +1570,7 @@ client.on(Events.InteractionCreate, async interaction => {
       const overwrites = [
         { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
         { id: interaction.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.AttachFiles, PermissionFlagsBits.ReadMessageHistory] },
-        { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels] },
+        { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ReadMessageHistory] },
       ];
       if (data.config.staffRoleId) {
         overwrites.push({
@@ -1732,12 +1744,12 @@ client.on(Events.InteractionCreate, async interaction => {
       await interaction.channel.send({
         content:
           `👑 <@${interaction.user.id}> が仲介を受け取りました！\n` +
-          `${sellerTarget} は上の **「🔐 メアド・パスをオーナーへ提出」** ボタンからログイン情報を送り、さらに **① ゲームからのログアウト動画** と **② ゲーム削除動画** をこのチャンネルへ投稿してください。`,
+          `${sellerTarget} は上の **「🔐 メアド・パス＆動画2本を提出」** ボタンから、**メアド・パスワード・ログアウト動画・ゲーム削除動画** をオーナーへ送信してください。`,
       });
       return;
     }
 
-    // STEP 2：売り手がメアド・パスワード提出モーダルを開く
+    // STEP 2：売り手がメアド・パスワード＋動画2本提出モーダルを開く
     if (interaction.customId.startsWith('escrow_submit_cred:')) {
       const chId = interaction.customId.split(':')[1];
       const escrow = data.escrows[chId];
@@ -1754,33 +1766,49 @@ client.on(Events.InteractionCreate, async interaction => {
 
       const modal = new ModalBuilder()
         .setCustomId(`escrow_cred_modal:${chId}`)
-        .setTitle('🔐 オーナーへアカウント情報提出');
+        .setTitle('🔐 オーナーへ情報＆動画提出');
 
-      modal.addComponents(
-        new ActionRowBuilder().addComponents(
-          new TextInputBuilder()
-            .setCustomId('cred_email')
-            .setLabel('引き継ぎ用メールアドレス / ログインID')
-            .setStyle(TextInputStyle.Short)
-            .setPlaceholder('例: example@gmail.com')
-            .setRequired(true)
-        ),
-        new ActionRowBuilder().addComponents(
-          new TextInputBuilder()
-            .setCustomId('cred_password')
-            .setLabel('パスワード')
-            .setStyle(TextInputStyle.Short)
-            .setPlaceholder('例: PassWord1234')
-            .setRequired(true)
-        ),
-        new ActionRowBuilder().addComponents(
-          new TextInputBuilder()
-            .setCustomId('cred_note')
-            .setLabel('補足（連携解除状況・二段階認証など / 任意）')
-            .setStyle(TextInputStyle.Paragraph)
-            .setPlaceholder('例: SNS連携すべて解除済みです')
-            .setRequired(false)
-        )
+      const emailInput = new TextInputBuilder()
+        .setCustomId('cred_email')
+        .setStyle(TextInputStyle.Short)
+        .setPlaceholder('例: example@gmail.com')
+        .setRequired(true);
+
+      const passInput = new TextInputBuilder()
+        .setCustomId('cred_password')
+        .setStyle(TextInputStyle.Short)
+        .setPlaceholder('例: PassWord1234')
+        .setRequired(true);
+
+      const videoUpload = new FileUploadBuilder()
+        .setCustomId('cred_videos')
+        .setMinValues(1)
+        .setMaxValues(2)
+        .setRequired(true);
+
+      const noteInput = new TextInputBuilder()
+        .setCustomId('cred_note')
+        .setStyle(TextInputStyle.Paragraph)
+        .setPlaceholder('例: SNS連携すべて解除済みです')
+        .setRequired(false);
+
+      modal.addLabelComponents(
+        new LabelBuilder()
+          .setLabel('引き継ぎ用メールアドレス / ログインID')
+          .setDescription('アカウントのログインIDまたはメールアドレスを入力してください。')
+          .setTextInputComponent(emailInput),
+        new LabelBuilder()
+          .setLabel('パスワード')
+          .setDescription('ログインパスワードを入力してください。')
+          .setTextInputComponent(passInput),
+        new LabelBuilder()
+          .setLabel('ログアウト動画・ゲーム削除動画（最大2本）')
+          .setDescription('①ゲームからのログアウト動画 と ②アプリ削除動画 を選択してください。')
+          .setFileUploadComponent(videoUpload),
+        new LabelBuilder()
+          .setLabel('引き継ぎ補足（任意）')
+          .setDescription('連携解除状況や注意事項があれば記入してください。')
+          .setTextInputComponent(noteInput)
       );
 
       await interaction.showModal(modal);
@@ -1799,7 +1827,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
       if (!escrow.credentialsSubmitted) {
         await interaction.reply({
-          content: '⚠️ まだ売り手から「メアド・パスワード」が提出されていません。先に売り手に提出してもらってください。',
+          content: '⚠️ まだ売り手から「メアド・パスワード＆動画」が提出されていません。先に売り手に提出してもらってください。',
           flags: MessageFlags.Ephemeral,
         });
         return;
@@ -1872,6 +1900,11 @@ client.on(Events.InteractionCreate, async interaction => {
         components: buildEscrowButtons(guild.id, chId, escrow),
       });
 
+      const videoLinksText =
+        Array.isArray(escrow.videoUrls) && escrow.videoUrls.length > 0
+          ? escrow.videoUrls.map((v, idx) => `${idx + 1}. [${v.name}](${v.url})`).join('\n')
+          : 'オーナー確認済み';
+
       const handoverEmbed = new EmbedBuilder()
         .setColor(0x2ECC71)
         .setTitle('🎉 仲介完了 — アカウント情報引き渡し')
@@ -1879,6 +1912,7 @@ client.on(Events.InteractionCreate, async interaction => {
         .addFields(
           { name: 'メールアドレス / ログインID', value: `\`\`\`${escrow.email}\`\`\``, inline: false },
           { name: 'パスワード', value: `\`\`\`${escrow.password}\`\`\``, inline: false },
+          { name: '確認済み動画（ログアウト・削除動画）', value: videoLinksText, inline: false },
           { name: '補足事項', value: escrow.note || 'なし', inline: false }
         );
 
@@ -1887,7 +1921,6 @@ client.on(Events.InteractionCreate, async interaction => {
         embeds: [handoverEmbed],
       });
 
-      // 購入者ロール自動付与（設定されている場合）
       if (data.config.buyerRoleId) {
         try {
           const buyerMember = await guild.members.fetch(escrow.buyerId);
@@ -1895,7 +1928,6 @@ client.on(Events.InteractionCreate, async interaction => {
         } catch {}
       }
 
-      // 売上/仲介完了ログ送信
       if (data.config.logChannelId) {
         try {
           const logCh = await guild.channels.fetch(data.config.logChannelId);
@@ -2033,39 +2065,49 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
+    // 5. チケットを閉じる（バグ修正版：確実にログ保存してチャンネル削除）
     if (interaction.customId === 'ticket_close_btn') {
-      await interaction.reply('🔒 5秒後にチケットを閉じて履歴ログを保存します...');
+      const targetChannel = interaction.channel;
+      if (!targetChannel) return;
 
-      if (data.config.escrows[interaction.channel.id]) {
-        delete data.escrows[interaction.channel.id];
-        await saveGuildData(guild);
+      await interaction.reply({ content: '🔒 5秒後にチケットを閉じて履歴ログを保存します...' });
+
+      try {
+        if (data.escrows && data.escrows[targetChannel.id]) {
+          delete data.escrows[targetChannel.id];
+          await saveGuildData(guild);
+        }
+      } catch (e) {
+        console.error('仲介データ削除エラー:', e);
       }
 
-      if (data.config.logChannelId) {
-        try {
+      try {
+        if (data.config.logChannelId) {
           const logCh = await guild.channels.fetch(data.config.logChannelId);
-          const fetched = await interaction.channel.messages.fetch({ limit: 100 });
+          const fetched = await targetChannel.messages.fetch({ limit: 100 });
           const sorted = [...fetched.values()].reverse();
           const logText = sorted
             .map(m => `[${new Date(m.createdTimestamp).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' })}] ${m.author.tag}: ${m.content || '(埋め込み/添付)'}`)
             .join('\n');
 
           const file = new AttachmentBuilder(Buffer.from(logText || '履歴なし', 'utf-8'), {
-            name: `log-${interaction.channel.name}.txt`,
+            name: `log-${targetChannel.name}.txt`,
           });
           await logCh.send({
-            content: `📁 チケット履歴保存: **#${interaction.channel.name}**（クローズ実行: <@${interaction.user.id}>）`,
+            content: `📁 チケット履歴保存: **#${targetChannel.name}**（クローズ実行: <@${interaction.user.id}>）`,
             files: [file],
           });
-        } catch (e) {
-          console.error('ログ保存失敗:', e);
         }
+      } catch (e) {
+        console.error('ログ保存失敗:', e);
       }
 
       setTimeout(async () => {
         try {
-          await interaction.channel.delete();
-        } catch {}
+          await targetChannel.delete('チケットクローズ');
+        } catch (err) {
+          console.error('チャンネル削除失敗:', err);
+        }
       }, 5000);
     }
   }
