@@ -26,7 +26,7 @@ app.get('/', (_req, res) => res.send('alive'));
 app.listen(process.env.PORT || 3000);
 
 // ==========================================
-// 1. 実績用データ（既存ラインナップ）
+// 1. 実績用データ（既存ラインナップ＋自販機自動実績用レビュー）
 // ==========================================
 const PRODUCTS = [
   {
@@ -85,6 +85,15 @@ const PRODUCTS = [
   },
 ];
 
+// 自販機購入時の自動実績用レビュープール
+const VENDING_AUTO_REVIEWS = [
+  '自販機で購入しましたが、対応が爆速ですぐにDMへ届きました！ありがとうございました！',
+  'スムーズに取引できて大満足です！また利用させていただきます。',
+  '安くて納品も一瞬でした！安心して購入できるショップです。',
+  '初めての利用でしたが丁寧に対応してもらえて助かりました！またお願いします！',
+  'コスパ最高です！すぐに使えました、ありがとうございます！',
+];
+
 const pick = a => a[Math.floor(Math.random() * a.length)];
 
 let FILES = [];
@@ -107,6 +116,7 @@ function getGuildData(guildId) {
       config: {
         staffRoleId: null,
         logChannelId: null,
+        achievementChannelId: null,
         buyerRoleId: null,
         verifyRoleId: null,
         dbChannelId: null,
@@ -116,6 +126,9 @@ function getGuildData(guildId) {
   }
   const data = store.get(guildId);
   if (!data.machines) data.machines = {};
+  if (data.config.achievementChannelId === undefined) {
+    data.config.achievementChannelId = null;
+  }
 
   if (data.vending && Object.keys(data.vending).length > 0 && Object.keys(data.machines).length === 0) {
     const defaultId = 'vm_default';
@@ -437,10 +450,11 @@ client.once(Events.ClientReady, async c => {
     // --- 初期設定 ---
     new SlashCommandBuilder()
       .setName('初期設定')
-      .setDescription('スタッフロール・ログ保存先・購入者ロールなどを設定します')
+      .setDescription('スタッフロール・ログ保存先・実績自動投稿先・購入者ロールなどを設定します')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
       .addRoleOption(o => o.setName('スタッフロール').setDescription('チケット対応を行う運営ロール').setRequired(false))
-      .addChannelOption(o => o.setName('ログチャンネル').setDescription('チケット履歴や購入通知を送るチャンネル').addChannelTypes(ChannelType.GuildText).setRequired(false))
+      .addChannelOption(o => o.setName('ログチャンネル').setDescription('チケット履歴や売上通知を送るチャンネル').addChannelTypes(ChannelType.GuildText).setRequired(false))
+      .addChannelOption(o => o.setName('実績チャンネル').setDescription('自販機購入時に販売実績を自動送信するチャンネル').addChannelTypes(ChannelType.GuildText).setRequired(false))
       .addRoleOption(o => o.setName('購入者ロール').setDescription('購入完了時に自動付与するロール').setRequired(false))
       .addRoleOption(o => o.setName('認証ロール').setDescription('認証パネルで付与するロール').setRequired(false)),
 
@@ -627,11 +641,13 @@ client.on(Events.InteractionCreate, async interaction => {
     if (cmd === '初期設定') {
       const staff = interaction.options.getRole('スタッフロール');
       const logCh = interaction.options.getChannel('ログチャンネル');
+      const achCh = interaction.options.getChannel('実績チャンネル');
       const buyer = interaction.options.getRole('購入者ロール');
       const verify = interaction.options.getRole('認証ロール');
 
       if (staff) data.config.staffRoleId = staff.id;
       if (logCh) data.config.logChannelId = logCh.id;
+      if (achCh) data.config.achievementChannelId = achCh.id;
       if (buyer) data.config.buyerRoleId = buyer.id;
       if (verify) data.config.verifyRoleId = verify.id;
 
@@ -643,6 +659,7 @@ client.on(Events.InteractionCreate, async interaction => {
         .addFields(
           { name: 'スタッフロール', value: data.config.staffRoleId ? `<@&${data.config.staffRoleId}>` : '未設定', inline: true },
           { name: 'ログチャンネル', value: data.config.logChannelId ? `<#${data.config.logChannelId}>` : '未設定', inline: true },
+          { name: '実績チャンネル（自販機連動）', value: data.config.achievementChannelId ? `<#${data.config.achievementChannelId}>` : '未設定', inline: true },
           { name: '購入者ロール', value: data.config.buyerRoleId ? `<@&${data.config.buyerRoleId}>` : '未設定', inline: true },
           { name: '認証ロール', value: data.config.verifyRoleId ? `<@&${data.config.verifyRoleId}>` : '未設定', inline: true },
         );
@@ -1222,7 +1239,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 3. 複数自販機対応：支払い確認＆DM自動納品（コピーしやすい別メッセージ送信版）
+    // 3. 複数自販機対応：支払い確認＆DM自動納品＆販売実績自動送信
     if (interaction.customId.startsWith('vending_approve:')) {
       const isStaff = interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
         (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
@@ -1262,9 +1279,7 @@ client.on(Events.InteractionCreate, async interaction => {
           )
           .setFooter({ text: '大切に保管してください' });
 
-        // 1通目: 購入明細Embed
         await buyerUser.send({ embeds: [dmEmbed] });
-        // 2通目: コピーしやすいように納品データ本体だけを単独テキスト送信
         await buyerUser.send(deliveredContent);
       } catch {
         dmSuccess = false;
@@ -1287,13 +1302,34 @@ client.on(Events.InteractionCreate, async interaction => {
         } catch {}
       }
 
+      // 実績チャンネルが設定されていれば自動で実績を投稿
+      let achPosted = false;
+      if (data.config.achievementChannelId) {
+        try {
+          const achCh = await guild.channels.fetch(data.config.achievementChannelId);
+          await sendAchievement(achCh, interaction.user, {
+            productName: item.name,
+            buyerId,
+            reviewText: pick(VENDING_AUTO_REVIEWS),
+            rating: 5,
+          });
+          achPosted = true;
+        } catch (e) {
+          console.error('自販機実績自動投稿エラー:', e);
+        }
+      }
+
+      const achNote = achPosted
+        ? `\n📊 <#${data.config.achievementChannelId}> に販売実績を自動送信しました！`
+        : '';
+
       if (dmSuccess) {
         await interaction.editReply({
-          content: `✅ <@${buyerId}> さんのDMへ **${item.name}** を自動納品しました！（残り在庫: ${remainLabel}）\n内容を確認したら「🔒 閉じる」でチャンネルを削除できます。`,
+          content: `✅ <@${buyerId}> さんのDMへ **${item.name}** を自動納品しました！（残り在庫: ${remainLabel}）${achNote}\n内容を確認したら「🔒 閉じる」でチャンネルを削除できます。`,
         });
       } else {
         await interaction.editReply({
-          content: `⚠️ <@${buyerId}> さんがDMを拒否しているためDM送信できませんでした。\n（納品データ: ||${deliveredContent}|| ）`,
+          content: `⚠️ <@${buyerId}> さんがDMを拒否しているためDM送信できませんでした。\n（納品データ: ||${deliveredContent}|| ）${achNote}`,
         });
       }
       return;
