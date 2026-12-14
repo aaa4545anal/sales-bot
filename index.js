@@ -149,7 +149,7 @@ try {
 }
 
 // ==========================================
-// 2. 永続データベース（複数自販機対応・Discord専用チャンネル保存方式）
+// 2. 永続データベース（自販機・仲介進行データ保存）
 // ==========================================
 const store = new Map();
 
@@ -165,10 +165,12 @@ function getGuildData(guildId) {
         dbChannelId: null,
       },
       machines: {},
+      escrows: {},
     });
   }
   const data = store.get(guildId);
   if (!data.machines) data.machines = {};
+  if (!data.escrows) data.escrows = {};
   if (data.config.achievementChannelId === undefined) {
     data.config.achievementChannelId = null;
   }
@@ -364,7 +366,7 @@ function buildReviewModal(guildId, defaultProductName = '') {
   const reviewInput = new TextInputBuilder()
     .setCustomId('rev_comment')
     .setStyle(TextInputStyle.Paragraph)
-    .setPlaceholder('例：発送が早く、無事に商品を受け取れました。')
+    .setPlaceholder('例：ちゃんと届いた！最高です。')
     .setMaxLength(500)
     .setRequired(true);
 
@@ -500,9 +502,43 @@ async function refreshMachinePanels(guild, machine) {
 }
 
 // ==========================================
-// 6. チケット用モーダル生成ヘルパー
+// 6. チケット＆仲介用モーダル・パネル生成ヘルパー
 // ==========================================
 function buildTicketModal(categoryType, parentCategoryId = 'none') {
+  if (categoryType === 'escrow') {
+    const modal = new ModalBuilder()
+      .setCustomId(`escrow_create_modal_${parentCategoryId}`)
+      .setTitle('🤝 仲介（エスクロー）チケット作成');
+
+    modal.addComponents(
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder()
+          .setCustomId('escrow_seller')
+          .setLabel('売り手のユーザーID または ユーザー名')
+          .setStyle(TextInputStyle.Short)
+          .setPlaceholder('例: 123456789012345678（右クリック→ユーザーIDをコピー）')
+          .setRequired(true)
+      ),
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder()
+          .setCustomId('escrow_item')
+          .setLabel('取引するゲーム名・アカウント内容')
+          .setStyle(TextInputStyle.Short)
+          .setPlaceholder('例: バウンティラッシュ 超フェス3体垢')
+          .setRequired(true)
+      ),
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder()
+          .setCustomId('escrow_price')
+          .setLabel('取引金額・支払い方法')
+          .setStyle(TextInputStyle.Short)
+          .setPlaceholder('例: 5,000円 / PayPay送金')
+          .setRequired(true)
+      )
+    );
+    return modal;
+  }
+
   const labels = {
     buy: ['🛒 販売・商品購入チケット', '希望する商品名・個数', '希望する支払い方法（PayPayなど）'],
     sell: ['💰 買取査定チケット', '売却したいゲーム名・アカウント内容', '希望買取金額・支払い受取方法'],
@@ -532,6 +568,100 @@ function buildTicketModal(categoryType, parentCategoryId = 'none') {
   );
 
   return modal;
+}
+
+function buildEscrowStatusEmbed(escrow) {
+  const stepDescriptions = {
+    1: '① 買い手がチケットを作成しました。\n👉 **仲介オーナー（スタッフ）** は下の「🙋 仲介を受け取る」ボタンを押してください。',
+    2: '② オーナーが仲介を受け取りました！\n👉 **売り手** は下の「🔐 メアド・パスをオーナーへ提出」からログイン情報を送り、さらにこのチャンネルに **「ゲームからのログアウト動画」** と **「ゲーム削除動画」** の2本を投稿してください。\n👉 確認後、**オーナー** が「🎬 提出・動画確認完了」を押してください。',
+    3: '③ オーナーがアカウント情報＆動画2本を確認しました！\n👉 **買い手** は売り手へお支払い（送金）を行ってください。\n👉 着金確認後、**売り手 または オーナー** が「💴 入金確認完了」を押してください。',
+    4: '④ 売り手への入金が確認されました！\n👉 **オーナー** は「📦 買い手へアカウント情報を引き渡す」を押して買い手へメアド・パスワードを渡してください。',
+    5: '⑤ 買い手へのアカウント引き渡しが完了しました！\n👉 **買い手** は「✍️ 実績レビューを記入する」ボタンから感想の投稿をお願いします。',
+  };
+
+  const stepTitles = {
+    1: 'STEP 1 / 5：オーナー受付待ち',
+    2: 'STEP 2 / 5：売り手の情報＆動画提出待ち',
+    3: 'STEP 3 / 5：買い手 → 売り手へお支払い待ち',
+    4: 'STEP 4 / 5：オーナー → 買い手へ引き渡し待ち',
+    5: 'STEP 5 / 5：仲介取引完了！',
+  };
+
+  return new EmbedBuilder()
+    .setColor(escrow.step === 5 ? 0x2ECC71 : 0xF1C40F)
+    .setTitle(`🤝 仲介チケット — ${stepTitles[escrow.step]}`)
+    .setDescription(stepDescriptions[escrow.step])
+    .addFields(
+      { name: '🛒 買い手', value: `<@${escrow.buyerId}>`, inline: true },
+      { name: '🏷️ 売り手', value: escrow.sellerId ? `<@${escrow.sellerId}>` : `${escrow.sellerRaw}（未特定）`, inline: true },
+      { name: '👑 担当オーナー', value: escrow.ownerId ? `<@${escrow.ownerId}>` : '未割当', inline: true },
+      { name: '📦 取引内容', value: escrow.itemName, inline: true },
+      { name: '💰 金額・支払方法', value: escrow.priceInfo, inline: true },
+      {
+        name: '📋 提出状況',
+        value: `メアド・パス: ${escrow.credentialsSubmitted ? '✅ オーナー提出済み（非公開保管中）' : '⬜ 未提出'}`,
+        inline: false,
+      }
+    )
+    .setFooter({ text: '安全のため、オーナーの指示に従って順番に進行してください' });
+}
+
+function buildEscrowButtons(guildId, channelId, escrow) {
+  const row1 = new ActionRowBuilder();
+
+  if (escrow.step === 1) {
+    row1.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`escrow_claim:${channelId}`)
+        .setLabel('🙋 仲介を受け取る（オーナー用）')
+        .setStyle(ButtonStyle.Primary)
+    );
+  } else if (escrow.step === 2) {
+    row1.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`escrow_submit_cred:${channelId}`)
+        .setLabel('🔐 メアド・パスをオーナーへ提出（売り手用）')
+        .setStyle(ButtonStyle.Success),
+      new ButtonBuilder()
+        .setCustomId(`escrow_verify_media:${channelId}`)
+        .setLabel('🎬 提出・動画確認完了（オーナー用）')
+        .setStyle(ButtonStyle.Primary)
+    );
+  } else if (escrow.step === 3) {
+    row1.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`escrow_confirm_paid:${channelId}`)
+        .setLabel('💴 売り手への入金確認完了（売り手/オーナー）')
+        .setStyle(ButtonStyle.Success)
+    );
+  } else if (escrow.step === 4) {
+    row1.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`escrow_deliver:${channelId}`)
+        .setLabel('📦 買い手へアカウント情報を引き渡す（オーナー用）')
+        .setStyle(ButtonStyle.Success)
+    );
+  } else if (escrow.step === 5) {
+    row1.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`open_review_modal:${guildId}:${escrow.buyerId}:${encodeURIComponent(escrow.itemName.slice(0, 40))}`)
+        .setLabel('✍️ 実績レビューを記入する（買い手用）')
+        .setStyle(ButtonStyle.Success),
+      new ButtonBuilder()
+        .setCustomId(`ticket_complete_role_${escrow.buyerId}`)
+        .setLabel('👑 購入者ロール付与')
+        .setStyle(ButtonStyle.Primary)
+    );
+  }
+
+  row1.addComponents(
+    new ButtonBuilder()
+      .setCustomId('ticket_close_btn')
+      .setLabel('🔒 閉じる（ログ保存）')
+      .setStyle(ButtonStyle.Danger)
+  );
+
+  return [row1];
 }
 
 // ==========================================
@@ -570,27 +700,28 @@ client.once(Events.ClientReady, async c => {
       .setName('初期設定')
       .setDescription('スタッフロール・ログ保存先・実績投稿先・購入者ロールなどを設定します')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
-      .addRoleOption(o => o.setName('スタッフロール').setDescription('チケット対応を行う運営ロール').setRequired(false))
+      .addRoleOption(o => o.setName('スタッフロール').setDescription('チケット・仲介対応を行う運営/オーナーロール').setRequired(false))
       .addChannelOption(o => o.setName('ログチャンネル').setDescription('チケット履歴や売上通知を送るチャンネル').addChannelTypes(ChannelType.GuildText).setRequired(false))
       .addChannelOption(o => o.setName('実績チャンネル').setDescription('購入者が書いた実績レビューを投稿するチャンネル').addChannelTypes(ChannelType.GuildText).setRequired(false))
       .addRoleOption(o => o.setName('購入者ロール').setDescription('購入完了時に自動付与するロール').setRequired(false))
       .addRoleOption(o => o.setName('認証ロール').setDescription('認証パネルで付与するロール').setRequired(false)),
 
-    // --- チケット系 ---
+    // --- チケット系（仲介パネル追加） ---
     new SlashCommandBuilder()
       .setName('チケットパネル')
-      .setDescription('販売・買取・お問い合わせなどのチケット作成パネルを設置します')
+      .setDescription('販売・買取・仲介・お問い合わせのチケット作成パネルを設置します')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
       .addStringOption(o =>
         o
           .setName('種類')
-          .setDescription('パネルの種類を選択（販売専用・買取専用・お問い合わせ専用・統合）')
+          .setDescription('パネルの種類を選択（仲介・販売・買取・お問い合わせ・統合）')
           .setRequired(true)
           .addChoices(
+            { name: '🤝 仲介（エスクロー）専用パネル', value: 'escrow' },
             { name: '🛒 販売（商品購入）専用パネル', value: 'buy' },
             { name: '💰 買取（アカウント売却）専用パネル', value: 'sell' },
             { name: '❓ お問い合わせ専用パネル', value: 'ask' },
-            { name: '📩 すべて選べる統合パネル', value: 'all' }
+            { name: '📩 すべて選べる統合パネル（仲介含む）', value: 'all' }
           )
       )
       .addChannelOption(o =>
@@ -743,7 +874,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 4. /実績記入（購入者本人が開くレビューモーダル）
+    // 4. /実績記入
     if (cmd === '実績記入') {
       await interaction.showModal(buildReviewModal(guild.id));
       return;
@@ -769,7 +900,7 @@ client.on(Events.InteractionCreate, async interaction => {
         .setColor(0x3498DB)
         .setTitle('⚙️ サーバー設定を保存しました')
         .addFields(
-          { name: 'スタッフロール', value: data.config.staffRoleId ? `<@&${data.config.staffRoleId}>` : '未設定', inline: true },
+          { name: 'スタッフ/仲介ロール', value: data.config.staffRoleId ? `<@&${data.config.staffRoleId}>` : '未設定', inline: true },
           { name: 'ログチャンネル', value: data.config.logChannelId ? `<#${data.config.logChannelId}>` : '未設定', inline: true },
           { name: '実績チャンネル', value: data.config.achievementChannelId ? `<#${data.config.achievementChannelId}>` : '未設定', inline: true },
           { name: '購入者ロール', value: data.config.buyerRoleId ? `<@&${data.config.buyerRoleId}>` : '未設定', inline: true },
@@ -786,6 +917,18 @@ client.on(Events.InteractionCreate, async interaction => {
       const catId = categoryCh ? categoryCh.id : 'none';
 
       const presets = {
+        escrow: {
+          title: '🤝 仲介（エスクロー）取引窓口',
+          desc:
+            '個人間でのアカウント売買を安全に行うための仲介チケットです。\n' +
+            '**【取引の流れ】**\n' +
+            '① 買い手がチケットを作成 → ② オーナーが受付\n' +
+            '③ 売り手がオーナーへメアド・パス・ログアウト動画・削除動画を提出\n' +
+            '④ 買い手から売り手へ送金 → ⑤ オーナーから買い手へアカウント引き渡し',
+          color: 0xE67E22,
+          btnLabel: '🤝 仲介チケットを作成（買い手用）',
+          btnStyle: ButtonStyle.Primary,
+        },
         buy: {
           title: '🛒 商品購入・代行依頼窓口',
           desc: '商品の購入・課金代行をご希望の方は、下のボタンを押して専用チケットを作成してください。\nスタッフとあなただけの専用チャンネルが作成されます。',
@@ -808,8 +951,8 @@ client.on(Events.InteractionCreate, async interaction => {
           btnStyle: ButtonStyle.Secondary,
         },
         all: {
-          title: '🎫 お問い合わせ・購入・買取窓口',
-          desc: 'ご希望の用件を下のメニューから選択してください。\nあなたとスタッフだけの専用チャンネルが作成されます。',
+          title: '🎫 仲介・購入・買取・お問い合わせ窓口',
+          desc: 'ご希望の用件を下のメニューから選択してください。\n専用チャンネルが作成されます。',
           color: 0x5865F2,
         },
       };
@@ -822,7 +965,7 @@ client.on(Events.InteractionCreate, async interaction => {
         .setColor(preset.color)
         .setTitle(title)
         .setDescription(desc)
-        .setFooter({ text: `${guild.name} サポート窓口` });
+        .setFooter({ text: `${guild.name} サポート・仲介窓口` });
 
       let row;
       if (kind === 'all') {
@@ -830,6 +973,7 @@ client.on(Events.InteractionCreate, async interaction => {
           .setCustomId(`ticket_create_select_${catId}`)
           .setPlaceholder('📩 用件を選択してチケットを作成')
           .addOptions(
+            { label: '🤝 仲介（エスクロー）を依頼したい', description: '個人間アカウント売買の安全仲介はこちら', value: 'escrow' },
             { label: '🛒 商品を購入したい（販売）', description: '代行・アカウント等の購入依頼はこちら', value: 'buy' },
             { label: '💰 アカウントを売りたい（買取）', description: 'ゲーム垢の買取査定・売却相談はこちら', value: 'sell' },
             { label: '❓ 質問・その他のお問い合わせ', description: '在庫確認や不明点の相談はこちら', value: 'ask' },
@@ -1180,7 +1324,7 @@ client.on(Events.InteractionCreate, async interaction => {
   // C. モーダル送信処理
   // ------------------------------------------
   if (interaction.isModalSubmit()) {
-    // 0. 購入者本人が入力した「実績を記入（手動）」モーダル送信（DM・サーバー両対応）
+    // 0. 購入者本人が入力した「実績を記入（手動）」モーダル送信
     if (interaction.customId.startsWith('review_submit_modal:')) {
       const targetGuildId = interaction.customId.split(':')[1];
       const targetGuild = client.guilds.cache.get(targetGuildId) || interaction.guild;
@@ -1235,7 +1379,170 @@ client.on(Events.InteractionCreate, async interaction => {
     if (!guild) return;
     const data = getGuildData(guild.id);
 
-    // 1. チケット作成モーダル完了 -> チャンネル生成
+    // 1. 仲介（エスクロー）チケット作成モーダル完了 -> 専用チャンネル生成
+    if (interaction.customId.startsWith('escrow_create_modal_')) {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const catId = interaction.customId.replace('escrow_create_modal_', '');
+
+      const sellerRaw = interaction.fields.getTextInputValue('escrow_seller').trim();
+      const itemName = interaction.fields.getTextInputValue('escrow_item').trim();
+      const priceInfo = interaction.fields.getTextInputValue('escrow_price').trim();
+
+      // 売り手の特定（ID数字またはユーザー名からサーバーメンバーを検索）
+      let sellerMember = null;
+      const numericId = sellerRaw.replace(/[^0-9]/g, '');
+      if (numericId.length >= 17) {
+        try {
+          sellerMember = await guild.members.fetch(numericId);
+        } catch {}
+      }
+      if (!sellerMember) {
+        try {
+          const allMembers = await guild.members.fetch();
+          const lower = sellerRaw.replace(/^@/, '').toLowerCase();
+          sellerMember = allMembers.find(
+            m =>
+              !m.user.bot &&
+              (m.user.username.toLowerCase() === lower ||
+                m.displayName.toLowerCase() === lower ||
+                m.user.tag.toLowerCase() === lower)
+          );
+        } catch {}
+      }
+
+      const overwrites = [
+        { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
+        {
+          id: interaction.user.id,
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.AttachFiles, PermissionFlagsBits.ReadMessageHistory],
+        },
+        {
+          id: client.user.id,
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels],
+        },
+      ];
+      if (sellerMember) {
+        overwrites.push({
+          id: sellerMember.id,
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.AttachFiles, PermissionFlagsBits.ReadMessageHistory],
+        });
+      }
+      if (data.config.staffRoleId) {
+        overwrites.push({
+          id: data.config.staffRoleId,
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.AttachFiles, PermissionFlagsBits.ReadMessageHistory],
+        });
+      }
+
+      const createOptions = {
+        name: `仲介-${interaction.user.username}`.slice(0, 30),
+        type: ChannelType.GuildText,
+        permissionOverwrites: overwrites,
+      };
+      if (catId && catId !== 'none' && guild.channels.cache.has(catId)) {
+        createOptions.parent = catId;
+      }
+
+      const ch = await guild.channels.create(createOptions);
+
+      const escrow = {
+        channelId: ch.id,
+        buyerId: interaction.user.id,
+        sellerId: sellerMember ? sellerMember.id : null,
+        sellerRaw,
+        ownerId: null,
+        itemName,
+        priceInfo,
+        step: 1,
+        credentialsSubmitted: false,
+        email: '',
+        password: '',
+        note: '',
+      };
+      data.escrows[ch.id] = escrow;
+      await saveGuildData(guild);
+
+      const staffPing = data.config.staffRoleId ? `<@&${data.config.staffRoleId}>` : '';
+      const sellerPing = sellerMember ? `<@${sellerMember.id}>` : `（売り手: ${sellerRaw} ※ID未一致の場合はオーナーがチャンネル権限に追加してください）`;
+
+      const statusMsg = await ch.send({
+        content: `${staffPing} 買い手: <@${interaction.user.id}> / 売り手: ${sellerPing}`,
+        embeds: [buildEscrowStatusEmbed(escrow)],
+        components: buildEscrowButtons(guild.id, ch.id, escrow),
+      });
+      escrow.panelMessageId = statusMsg.id;
+      await saveGuildData(guild);
+
+      await interaction.editReply({ content: `✅ 仲介チケットを作成しました → <#${ch.id}>` });
+      return;
+    }
+
+    // 2. 売り手がオーナーへメアド・パスワードを秘密提出するモーダル
+    if (interaction.customId.startsWith('escrow_cred_modal:')) {
+      const chId = interaction.customId.split(':')[1];
+      const escrow = data.escrows[chId];
+      if (!escrow) {
+        await interaction.reply({ content: '❌ 仲介データが見つかりません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      const email = interaction.fields.getTextInputValue('cred_email').trim();
+      const password = interaction.fields.getTextInputValue('cred_password').trim();
+      const note = (interaction.fields.getTextInputValue('cred_note') || '').trim();
+
+      escrow.credentialsSubmitted = true;
+      escrow.email = email;
+      escrow.password = password;
+      escrow.note = note;
+      if (!escrow.sellerId) escrow.sellerId = interaction.user.id;
+      await saveGuildData(guild);
+
+      // パネルEmbed更新
+      try {
+        const panelMsg = await interaction.channel.messages.fetch(escrow.panelMessageId);
+        await panelMsg.edit({
+          embeds: [buildEscrowStatusEmbed(escrow)],
+          components: buildEscrowButtons(guild.id, chId, escrow),
+        });
+      } catch {}
+
+      // オーナー（担当スタッフ）のDMへ即座に秘密送信（買い手には見えない）
+      let dmSent = false;
+      if (escrow.ownerId) {
+        try {
+          const ownerUser = await client.users.fetch(escrow.ownerId);
+          const secretEmbed = new EmbedBuilder()
+            .setColor(0xE67E22)
+            .setTitle(`🔐 仲介アカウント情報提出（#${interaction.channel.name}）`)
+            .setDescription('売り手からアカウント情報が提出されました。チャンネルで動画2本（ログアウト動画・削除動画）を確認後、「提出・動画確認完了」を押してください。')
+            .addFields(
+              { name: '売り手', value: `<@${interaction.user.id}>`, inline: true },
+              { name: '買い手', value: `<@${escrow.buyerId}>`, inline: true },
+              { name: 'メールアドレス / ID', value: `\`\`\`${email}\`\`\``, inline: false },
+              { name: 'パスワード', value: `\`\`\`${password}\`\`\``, inline: false },
+              { name: '引き継ぎ補足', value: note || 'なし', inline: false }
+            );
+          await ownerUser.send({ embeds: [secretEmbed] });
+          dmSent = true;
+        } catch {}
+      }
+
+      await interaction.channel.send({
+        content:
+          `🔐 <@${interaction.user.id}>（売り手）が **メールアドレス・パスワードをオーナーへ提出完了** しました！\n` +
+          `続けてこのチャンネルに **① ゲームからのログアウト動画** と **② ゲーム削除動画** の2本を送信してください。`,
+      });
+
+      await interaction.reply({
+        content: dmSent
+          ? '✅ メアド・パスワードをオーナーのDMへ安全に送信しました！（買い手にはまだ公開されません）\n続けてチャンネルにログアウト動画・ゲーム削除動画を投稿してください。'
+          : '✅ メアド・パスワードをBotに安全に保管しました！（オーナーが引き渡しボタンを押すまで買い手には公開されません）\n続けてチャンネルにログアウト動画・ゲーム削除動画を投稿してください。',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    // 3. 通常チケット作成モーダル完了 -> チャンネル生成
     if (interaction.customId.startsWith('ticket_modal_')) {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const parts = interaction.customId.split('_');
@@ -1301,7 +1608,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 2. 自販機商品追加モーダル
+    // 4. 自販機商品追加モーダル
     if (interaction.customId.startsWith('vending_add_modal:')) {
       const machineId = interaction.customId.split(':')[1];
       const machine = data.machines[machineId];
@@ -1350,7 +1657,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 3. お知らせ作成モーダル
+    // 5. お知らせ作成モーダル
     if (interaction.customId === 'announce_modal') {
       const title = interaction.fields.getTextInputValue('ann_title');
       const body = interaction.fields.getTextInputValue('ann_body');
@@ -1373,7 +1680,7 @@ client.on(Events.InteractionCreate, async interaction => {
   // D. ボタン操作
   // ------------------------------------------
   if (interaction.isButton()) {
-    // 0. 購入者本人用「実績レビューを記入」ボタン（DM・チケット・自販機チャンネル共通）
+    // 0. 購入者本人用「実績レビューを記入」ボタン
     if (interaction.customId.startsWith('open_review_modal:')) {
       const parts = interaction.customId.split(':');
       const targetGuildId = parts[1];
@@ -1395,8 +1702,214 @@ client.on(Events.InteractionCreate, async interaction => {
     const guild = interaction.guild;
     if (!guild) return;
     const data = getGuildData(guild.id);
+    const isStaff =
+      interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
+      (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
 
-    // 1. 個別チケットパネルのボタン
+    // ------------------------------------------
+    // 仲介チケット進行ボタン群
+    // ------------------------------------------
+    // STEP 1 -> 2：オーナーが仲介を受け取る
+    if (interaction.customId.startsWith('escrow_claim:')) {
+      if (!isStaff) {
+        await interaction.reply({ content: '❌ 仲介の受取はオーナー（スタッフロール）のみ実行できます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const chId = interaction.customId.split(':')[1];
+      const escrow = data.escrows[chId];
+      if (!escrow) return;
+
+      escrow.ownerId = interaction.user.id;
+      escrow.step = 2;
+      await saveGuildData(guild);
+
+      await interaction.update({
+        embeds: [buildEscrowStatusEmbed(escrow)],
+        components: buildEscrowButtons(guild.id, chId, escrow),
+      });
+
+      const sellerTarget = escrow.sellerId ? `<@${escrow.sellerId}>` : '売り手の方';
+      await interaction.channel.send({
+        content:
+          `👑 <@${interaction.user.id}> が仲介を受け取りました！\n` +
+          `${sellerTarget} は上の **「🔐 メアド・パスをオーナーへ提出」** ボタンからログイン情報を送り、さらに **① ゲームからのログアウト動画** と **② ゲーム削除動画** をこのチャンネルへ投稿してください。`,
+      });
+      return;
+    }
+
+    // STEP 2：売り手がメアド・パスワード提出モーダルを開く
+    if (interaction.customId.startsWith('escrow_submit_cred:')) {
+      const chId = interaction.customId.split(':')[1];
+      const escrow = data.escrows[chId];
+      if (!escrow) return;
+
+      if (interaction.user.id === escrow.buyerId) {
+        await interaction.reply({ content: '❌ このボタンは売り手専用です（買い手は押せません）。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (escrow.sellerId && interaction.user.id !== escrow.sellerId && !isStaff) {
+        await interaction.reply({ content: '❌ この取引の売り手本人だけが提出できます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      const modal = new ModalBuilder()
+        .setCustomId(`escrow_cred_modal:${chId}`)
+        .setTitle('🔐 オーナーへアカウント情報提出');
+
+      modal.addComponents(
+        new ActionRowBuilder().addComponents(
+          new TextInputBuilder()
+            .setCustomId('cred_email')
+            .setLabel('引き継ぎ用メールアドレス / ログインID')
+            .setStyle(TextInputStyle.Short)
+            .setPlaceholder('例: example@gmail.com')
+            .setRequired(true)
+        ),
+        new ActionRowBuilder().addComponents(
+          new TextInputBuilder()
+            .setCustomId('cred_password')
+            .setLabel('パスワード')
+            .setStyle(TextInputStyle.Short)
+            .setPlaceholder('例: PassWord1234')
+            .setRequired(true)
+        ),
+        new ActionRowBuilder().addComponents(
+          new TextInputBuilder()
+            .setCustomId('cred_note')
+            .setLabel('補足（連携解除状況・二段階認証など / 任意）')
+            .setStyle(TextInputStyle.Paragraph)
+            .setPlaceholder('例: SNS連携すべて解除済みです')
+            .setRequired(false)
+        )
+      );
+
+      await interaction.showModal(modal);
+      return;
+    }
+
+    // STEP 2 -> 3：オーナーが提出情報＆動画2本を確認完了
+    if (interaction.customId.startsWith('escrow_verify_media:')) {
+      if (!isStaff) {
+        await interaction.reply({ content: '❌ このボタンはオーナー（スタッフ）のみ実行できます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const chId = interaction.customId.split(':')[1];
+      const escrow = data.escrows[chId];
+      if (!escrow) return;
+
+      if (!escrow.credentialsSubmitted) {
+        await interaction.reply({
+          content: '⚠️ まだ売り手から「メアド・パスワード」が提出されていません。先に売り手に提出してもらってください。',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      escrow.step = 3;
+      await saveGuildData(guild);
+
+      await interaction.update({
+        embeds: [buildEscrowStatusEmbed(escrow)],
+        components: buildEscrowButtons(guild.id, chId, escrow),
+      });
+
+      await interaction.channel.send({
+        content:
+          `✅ オーナー（<@${interaction.user.id}>）が **アカウント情報・ログアウト動画・ゲーム削除動画** の確認を完了しました！\n` +
+          `👉 <@${escrow.buyerId}>（買い手）は **売り手へお支払い（${escrow.priceInfo}）** を行ってください。\n` +
+          `着金が完了したら、売り手またはオーナーが **「💴 売り手への入金確認完了」** を押してください。`,
+      });
+      return;
+    }
+
+    // STEP 3 -> 4：売り手への入金確認完了
+    if (interaction.customId.startsWith('escrow_confirm_paid:')) {
+      const chId = interaction.customId.split(':')[1];
+      const escrow = data.escrows[chId];
+      if (!escrow) return;
+
+      const isSeller = escrow.sellerId && interaction.user.id === escrow.sellerId;
+      if (!isStaff && !isSeller) {
+        await interaction.reply({
+          content: '❌ 入金確認ボタンは「売り手」または「オーナー」のみ押せます。',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      escrow.step = 4;
+      await saveGuildData(guild);
+
+      await interaction.update({
+        embeds: [buildEscrowStatusEmbed(escrow)],
+        components: buildEscrowButtons(guild.id, chId, escrow),
+      });
+
+      const ownerPing = escrow.ownerId ? `<@${escrow.ownerId}>` : 'オーナー';
+      await interaction.channel.send({
+        content:
+          `💴 売り手への入金が確認されました！\n` +
+          `👉 ${ownerPing} は **「📦 買い手へアカウント情報を引き渡す」** ボタンを押して、買い手へアカウント情報を渡してください。`,
+      });
+      return;
+    }
+
+    // STEP 4 -> 5：オーナーが買い手へアカウント情報を引き渡す
+    if (interaction.customId.startsWith('escrow_deliver:')) {
+      if (!isStaff) {
+        await interaction.reply({ content: '❌ このボタンはオーナー（スタッフ）のみ実行できます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const chId = interaction.customId.split(':')[1];
+      const escrow = data.escrows[chId];
+      if (!escrow) return;
+
+      escrow.step = 5;
+      await saveGuildData(guild);
+
+      await interaction.update({
+        embeds: [buildEscrowStatusEmbed(escrow)],
+        components: buildEscrowButtons(guild.id, chId, escrow),
+      });
+
+      const handoverEmbed = new EmbedBuilder()
+        .setColor(0x2ECC71)
+        .setTitle('🎉 仲介完了 — アカウント情報引き渡し')
+        .setDescription(`<@${escrow.buyerId}> さんへアカウント情報をお渡しします。ログイン確認後、パスワード等の変更を行ってください。`)
+        .addFields(
+          { name: 'メールアドレス / ログインID', value: `\`\`\`${escrow.email}\`\`\``, inline: false },
+          { name: 'パスワード', value: `\`\`\`${escrow.password}\`\`\``, inline: false },
+          { name: '補足事項', value: escrow.note || 'なし', inline: false }
+        );
+
+      await interaction.channel.send({
+        content: `📦 <@${escrow.buyerId}> アカウントの引き渡しが完了しました！下のボタンから実績レビューの記入もお願いします！`,
+        embeds: [handoverEmbed],
+      });
+
+      // 購入者ロール自動付与（設定されている場合）
+      if (data.config.buyerRoleId) {
+        try {
+          const buyerMember = await guild.members.fetch(escrow.buyerId);
+          await buyerMember.roles.add(data.config.buyerRoleId);
+        } catch {}
+      }
+
+      // 売上/仲介完了ログ送信
+      if (data.config.logChannelId) {
+        try {
+          const logCh = await guild.channels.fetch(data.config.logChannelId);
+          await logCh.send({
+            content: `🤝 **仲介取引完了ログ** | 買い手: <@${escrow.buyerId}> | 売り手: ${escrow.sellerId ? `<@${escrow.sellerId}>` : escrow.sellerRaw} | 担当: <@${interaction.user.id}> | 商品: **${escrow.itemName}**（${escrow.priceInfo}）`,
+          });
+        } catch {}
+      }
+      return;
+    }
+
+    // ------------------------------------------
+    // 既存チケット・認証・自販機ボタン群
+    // ------------------------------------------
     if (interaction.customId.startsWith('ticket_open_btn_')) {
       const parts = interaction.customId.split('_');
       const kind = parts[3];
@@ -1405,7 +1918,6 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 2. 認証ボタン
     if (interaction.customId === 'verify_user_btn') {
       if (!data.config.verifyRoleId) {
         await interaction.reply({ content: '⚠️ 管理者がまだ `/初期設定` で認証ロールを設定していません。', flags: MessageFlags.Ephemeral });
@@ -1420,10 +1932,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 3. チケット内で購入者ロール付与
     if (interaction.customId.startsWith('ticket_complete_role_')) {
-      const isStaff = interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
-        (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
       if (!isStaff) {
         await interaction.reply({ content: '❌ このボタンはスタッフのみ使用できます。', flags: MessageFlags.Ephemeral });
         return;
@@ -1443,10 +1952,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 4. 複数自販機対応：支払い確認＆DM自動納品（レビュー記入ボタンを購入者＆DMに送る）
     if (interaction.customId.startsWith('vending_approve:')) {
-      const isStaff = interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
-        (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
       if (!isStaff) {
         await interaction.reply({ content: '❌ このボタンはスタッフのみ使用できます。', flags: MessageFlags.Ephemeral });
         return;
@@ -1527,9 +2033,13 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 5. チケットを閉じる（会話ログをテキスト保存してから削除）
     if (interaction.customId === 'ticket_close_btn') {
       await interaction.reply('🔒 5秒後にチケットを閉じて履歴ログを保存します...');
+
+      if (data.config.escrows[interaction.channel.id]) {
+        delete data.escrows[interaction.channel.id];
+        await saveGuildData(guild);
+      }
 
       if (data.config.logChannelId) {
         try {
