@@ -99,7 +99,11 @@ try {
 // ==========================================
 // 2. 永続データベース（Discord専用チャンネル保存方式）
 // ==========================================
-// guildId => { config: { staffRoleId, logChannelId, buyerRoleId, verifyRoleId, dbChannelId }, vending: { [itemId]: { id, name, price, desc, stocks: [] } }, vendingPanels: [{ channelId, messageId }] }
+// guildId => {
+//   config: { staffRoleId, logChannelId, buyerRoleId, verifyRoleId, dbChannelId },
+//   vending: { [itemId]: { id, name, price, desc, stocks: [], infinite: boolean } },
+//   vendingPanels: [{ channelId, messageId }]
+// }
 const store = new Map();
 
 function getGuildData(guildId) {
@@ -273,8 +277,12 @@ function clearAllTimers() {
 }
 
 // ==========================================
-// 4. 自販機パネル生成＆全パネル自動更新
+// 4. 自販機パネル生成＆全パネル自動更新（無限在庫対応）
 // ==========================================
+function isItemAvailable(item) {
+  return item && item.stocks.length > 0;
+}
+
 function buildVendingPayload(guild) {
   const data = getGuildData(guild.id);
   const items = Object.values(data.vending);
@@ -292,7 +300,15 @@ function buildVendingPayload(guild) {
   if (items.length > 0) {
     for (const item of items) {
       const stockCount = item.stocks.length;
-      const statusText = stockCount > 0 ? `🟢 在庫: **${stockCount}個**` : '🔴 **売り切れ**';
+      let statusText;
+      if (item.infinite && stockCount > 0) {
+        statusText = '♾️ 在庫: **無限（常時販売中）**';
+      } else if (stockCount > 0) {
+        statusText = `🟢 在庫: **${stockCount}個**`;
+      } else {
+        statusText = '🔴 **売り切れ**';
+      }
+
       embed.addFields({
         name: `${item.name} — ¥${item.price.toLocaleString('ja-JP')}`,
         value: `${item.desc || '即時納品対応商品'}\n${statusText}`,
@@ -301,7 +317,7 @@ function buildVendingPayload(guild) {
     }
   }
 
-  const availableItems = items.filter(i => i.stocks.length > 0);
+  const availableItems = items.filter(isItemAvailable);
   if (availableItems.length === 0) {
     return { embeds: [embed], components: [] };
   }
@@ -312,7 +328,7 @@ function buildVendingPayload(guild) {
     .addOptions(
       availableItems.slice(0, 25).map(item => ({
         label: `${item.name}（¥${item.price.toLocaleString('ja-JP')}）`,
-        description: `残り在庫: ${item.stocks.length}個 | ${item.desc?.slice(0, 40) || '即時納品'}`,
+        description: `${item.infinite ? '在庫: 無限' : `残り在庫: ${item.stocks.length}個`} | ${item.desc?.slice(0, 40) || '即時納品'}`,
         value: item.id,
       }))
     );
@@ -340,7 +356,42 @@ async function refreshAllVendingPanels(guild) {
 }
 
 // ==========================================
-// 5. Bot本体＆スラッシュコマンド定義
+// 5. チケット用モーダル生成ヘルパー
+// ==========================================
+function buildTicketModal(categoryType, parentCategoryId = 'none') {
+  const labels = {
+    buy: ['🛒 販売・商品購入チケット', '希望する商品名・個数', '希望する支払い方法（PayPayなど）'],
+    sell: ['💰 買取査定チケット', '売却したいゲーム名・アカウント内容', '希望買取金額・支払い受取方法'],
+    ask: ['❓ お問い合わせチケット', 'お問い合わせの件名', '詳しい質問内容'],
+  };
+  const [title, q1, q2] = labels[categoryType] || labels.ask;
+
+  const modal = new ModalBuilder()
+    .setCustomId(`ticket_modal_${categoryType}_${parentCategoryId}`)
+    .setTitle(title);
+
+  modal.addComponents(
+    new ActionRowBuilder().addComponents(
+      new TextInputBuilder()
+        .setCustomId('ticket_q1')
+        .setLabel(q1)
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true)
+    ),
+    new ActionRowBuilder().addComponents(
+      new TextInputBuilder()
+        .setCustomId('ticket_q2')
+        .setLabel(q2)
+        .setStyle(TextInputStyle.Paragraph)
+        .setRequired(true)
+    )
+  );
+
+  return modal;
+}
+
+// ==========================================
+// 6. Bot本体＆スラッシュコマンド定義
 // ==========================================
 const client = new Client({
   intents: [
@@ -384,18 +435,37 @@ client.once(Events.ClientReady, async c => {
       .addRoleOption(o => o.setName('購入者ロール').setDescription('購入完了時に自動付与するロール').setRequired(false))
       .addRoleOption(o => o.setName('認証ロール').setDescription('認証パネルで付与するロール').setRequired(false)),
 
-    // --- チケット系 ---
+    // --- チケット系（販売・買取・お問い合わせ個別作成対応） ---
     new SlashCommandBuilder()
       .setName('チケットパネル')
-      .setDescription('お問い合わせ・購入チケット作成パネルを設置します')
+      .setDescription('販売・買取・お問い合わせなどのチケット作成パネルを設置します')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
-      .addStringOption(o => o.setName('タイトル').setDescription('パネルのタイトル（省略可）').setRequired(false))
-      .addStringOption(o => o.setName('説明').setDescription('パネルの説明文（省略可）').setRequired(false)),
+      .addStringOption(o =>
+        o
+          .setName('種類')
+          .setDescription('パネルの種類を選択（販売専用・買取専用・お問い合わせ専用・統合）')
+          .setRequired(true)
+          .addChoices(
+            { name: '🛒 販売（商品購入）専用パネル', value: 'buy' },
+            { name: '💰 買取（アカウント売却）専用パネル', value: 'sell' },
+            { name: '❓ お問い合わせ専用パネル', value: 'ask' },
+            { name: '📩 すべて選べる統合パネル', value: 'all' }
+          )
+      )
+      .addChannelOption(o =>
+        o
+          .setName('作成先カテゴリ')
+          .setDescription('チケットチャンネルを作成するカテゴリフォルダ（省略可）')
+          .addChannelTypes(ChannelType.GuildCategory)
+          .setRequired(false)
+      )
+      .addStringOption(o => o.setName('タイトル').setDescription('パネルのタイトル（省略時は自動設定）').setRequired(false))
+      .addStringOption(o => o.setName('説明').setDescription('パネルの説明文（省略時は自動設定）').setRequired(false)),
 
     // --- 自販機系 ---
     new SlashCommandBuilder()
       .setName('自販機商品追加')
-      .setDescription('自販機に商品を登録・在庫を追加します（モーダルが開きます）')
+      .setDescription('自販機に商品を登録・在庫を追加します（無限在庫にも対応）')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
     new SlashCommandBuilder()
       .setName('自販機設置')
@@ -427,7 +497,7 @@ client.once(Events.ClientReady, async c => {
 });
 
 // ==========================================
-// 6. インタラクション処理（コマンド・ボタン・セレクト・モーダル）
+// 7. インタラクション処理
 // ==========================================
 client.on(Events.InteractionCreate, async interaction => {
   const guild = interaction.guild;
@@ -523,35 +593,76 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 6. /チケットパネル
+    // 6. /チケットパネル（販売・買取・お問い合わせ個別作成対応）
     if (cmd === 'チケットパネル') {
-      const title = interaction.options.getString('タイトル') || '🎫 お問い合わせ・購入窓口';
-      const desc = interaction.options.getString('説明') || 'ご希望の用件を下のメニューから選択してください。\nあなたとスタッフだけの専用チャンネルが作成されます。';
+      const kind = interaction.options.getString('種類');
+      const categoryCh = interaction.options.getChannel('作成先カテゴリ');
+      const catId = categoryCh ? categoryCh.id : 'none';
+
+      const presets = {
+        buy: {
+          title: '🛒 商品購入・代行依頼窓口',
+          desc: '商品の購入・課金代行をご希望の方は、下のボタンを押して専用チケットを作成してください。\nスタッフとあなただけの専用チャンネルが作成されます。',
+          color: 0x2ECC71,
+          btnLabel: '🛒 購入チケットを作成',
+          btnStyle: ButtonStyle.Success,
+        },
+        sell: {
+          title: '💰 アカウント買取査定窓口',
+          desc: 'ゲームアカウントの売却・買取査定をご希望の方は、下のボタンを押して専用チケットを作成してください。\n査定から入金まで迅速に対応いたします。',
+          color: 0xF1C40F,
+          btnLabel: '💰 買取チケットを作成',
+          btnStyle: ButtonStyle.Primary,
+        },
+        ask: {
+          title: '❓ お問い合わせ・質問窓口',
+          desc: '在庫の確認や取引に関するご不明点がある方は、下のボタンを押してお気軽にお問い合わせください。',
+          color: 0x5865F2,
+          btnLabel: '❓ お問い合わせチケットを作成',
+          btnStyle: ButtonStyle.Secondary,
+        },
+        all: {
+          title: '🎫 お問い合わせ・購入・買取窓口',
+          desc: 'ご希望の用件を下のメニューから選択してください。\nあなたとスタッフだけの専用チャンネルが作成されます。',
+          color: 0x5865F2,
+        },
+      };
+
+      const preset = presets[kind];
+      const title = interaction.options.getString('タイトル') || preset.title;
+      const desc = interaction.options.getString('説明') || preset.desc;
 
       const embed = new EmbedBuilder()
-        .setColor(0x5865F2)
+        .setColor(preset.color)
         .setTitle(title)
         .setDescription(desc)
         .setFooter({ text: `${guild.name} サポート窓口` });
 
-      const select = new StringSelectMenuBuilder()
-        .setCustomId('ticket_create_select')
-        .setPlaceholder('📩 用件を選択してチケットを作成')
-        .addOptions(
-          { label: '🛒 商品を購入したい', description: '代行・アカウント等の購入依頼はこちら', value: 'buy' },
-          { label: '💰 アカウントを売りたい（買取査定）', description: 'ゲーム垢の買取査定・売却相談はこちら', value: 'sell' },
-          { label: '❓ 質問・その他のお問い合わせ', description: '在庫確認や不明点の相談はこちら', value: 'ask' },
-        );
+      let row;
+      if (kind === 'all') {
+        const select = new StringSelectMenuBuilder()
+          .setCustomId(`ticket_create_select_${catId}`)
+          .setPlaceholder('📩 用件を選択してチケットを作成')
+          .addOptions(
+            { label: '🛒 商品を購入したい（販売）', description: '代行・アカウント等の購入依頼はこちら', value: 'buy' },
+            { label: '💰 アカウントを売りたい（買取）', description: 'ゲーム垢の買取査定・売却相談はこちら', value: 'sell' },
+            { label: '❓ 質問・その他のお問い合わせ', description: '在庫確認や不明点の相談はこちら', value: 'ask' },
+          );
+        row = new ActionRowBuilder().addComponents(select);
+      } else {
+        const btn = new ButtonBuilder()
+          .setCustomId(`ticket_open_btn_${kind}_${catId}`)
+          .setLabel(preset.btnLabel)
+          .setStyle(preset.btnStyle);
+        row = new ActionRowBuilder().addComponents(btn);
+      }
 
-      await interaction.channel.send({
-        embeds: [embed],
-        components: [new ActionRowBuilder().addComponents(select)],
-      });
-      await interaction.reply({ content: '✅ チケットパネルを設置しました！', flags: MessageFlags.Ephemeral });
+      await interaction.channel.send({ embeds: [embed], components: [row] });
+      await interaction.reply({ content: `✅ 「${title}」を設置しました！`, flags: MessageFlags.Ephemeral });
       return;
     }
 
-    // 7. /自販機商品追加（モーダル表示）
+    // 7. /自販機商品追加（無限在庫対応モーダル）
     if (cmd === '自販機商品追加') {
       const modal = new ModalBuilder()
         .setCustomId('vending_add_modal')
@@ -576,16 +687,24 @@ client.on(Events.InteractionCreate, async interaction => {
         ),
         new ActionRowBuilder().addComponents(
           new TextInputBuilder()
+            .setCustomId('item_infinite')
+            .setLabel('無限在庫にする場合は「無限」と入力（通常は空欄）')
+            .setStyle(TextInputStyle.Short)
+            .setPlaceholder('無限 / 空欄（1行＝1在庫）')
+            .setRequired(false)
+        ),
+        new ActionRowBuilder().addComponents(
+          new TextInputBuilder()
             .setCustomId('item_desc')
             .setLabel('商品の説明文')
             .setStyle(TextInputStyle.Short)
-            .setPlaceholder('例: 購入後DMにログイン情報が自動送信されます')
+            .setPlaceholder('例: 購入後DMに自動送信されます')
             .setRequired(false)
         ),
         new ActionRowBuilder().addComponents(
           new TextInputBuilder()
             .setCustomId('item_stocks')
-            .setLabel('納品データ（1行につき1在庫として登録されます）')
+            .setLabel('納品データ（通常は1行1在庫 / 無限時は全体が1セット）')
             .setStyle(TextInputStyle.Paragraph)
             .setPlaceholder('例:\nmail1@example.com : pass1234\nmail2@example.com : pass5678')
             .setRequired(true)
@@ -625,7 +744,7 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       const lines = items.map(
-        i => `• **${i.name}**（ID: \`${i.id}\`）| ¥${i.price} | 残り在庫: **${i.stocks.length}個**`
+        i => `• **${i.name}**（ID: \`${i.id}\`）| ¥${i.price} | 在庫: **${i.infinite ? '♾️ 無限' : `${i.stocks.length}個`}**`
       );
       await interaction.reply({
         content: `📦 **現在の自販機在庫一覧**\n${lines.join('\n')}\n\n※商品を消す場合は \`/自販機在庫確認 削除する商品id:ID\` を実行してください。`,
@@ -655,7 +774,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 11. /お知らせ（モーダル表示）
+    // 11. /お知らせ
     if (cmd === 'お知らせ') {
       const modal = new ModalBuilder()
         .setCustomId('announce_modal')
@@ -697,46 +816,19 @@ client.on(Events.InteractionCreate, async interaction => {
   // B. セレクトメニュー操作
   // ------------------------------------------
   if (interaction.isStringSelectMenu()) {
-    // チケット用件選択 -> 事前ヒアリングモーダルを開く
-    if (interaction.customId === 'ticket_create_select') {
+    // 統合チケットパネルからの選択
+    if (interaction.customId.startsWith('ticket_create_select_')) {
+      const catId = interaction.customId.replace('ticket_create_select_', '');
       const categoryType = interaction.values[0];
-      const labels = {
-        buy: ['🛒 商品購入チケット', '希望する商品名・個数', '希望する支払い方法（PayPayなど）'],
-        sell: ['💰 買取査定チケット', '売却したいゲーム名・アカウント内容', '希望買取金額・支払い受取方法'],
-        ask: ['❓ お問い合わせチケット', 'お問い合わせの件名', '詳しい質問内容'],
-      };
-      const [title, q1, q2] = labels[categoryType] || labels.ask;
-
-      const modal = new ModalBuilder()
-        .setCustomId(`ticket_modal_${categoryType}`)
-        .setTitle(title);
-
-      modal.addComponents(
-        new ActionRowBuilder().addComponents(
-          new TextInputBuilder()
-            .setCustomId('ticket_q1')
-            .setLabel(q1)
-            .setStyle(TextInputStyle.Short)
-            .setRequired(true)
-        ),
-        new ActionRowBuilder().addComponents(
-          new TextInputBuilder()
-            .setCustomId('ticket_q2')
-            .setLabel(q2)
-            .setStyle(TextInputStyle.Paragraph)
-            .setRequired(true)
-        )
-      );
-
-      await interaction.showModal(modal);
+      await interaction.showModal(buildTicketModal(categoryType, catId));
       return;
     }
 
-    // 自販機商品選択 -> 専用購入チケット（決済＆自動納品チャンネル）を作成
+    // 自販機商品選択 -> 専用購入チケット作成
     if (interaction.customId === 'vending_select') {
       const itemId = interaction.values[0];
       const item = data.vending[itemId];
-      if (!item || item.stocks.length === 0) {
+      if (!isItemAvailable(item)) {
         await interaction.reply({ content: '❌ 申し訳ありません、この商品はたった今売り切れました。', flags: MessageFlags.Ephemeral });
         await refreshAllVendingPanels(guild);
         return;
@@ -773,7 +865,7 @@ client.on(Events.InteractionCreate, async interaction => {
         .addFields(
           { name: '購入商品', value: item.name, inline: true },
           { name: 'お支払い金額', value: `**¥${item.price.toLocaleString('ja-JP')}**`, inline: true },
-          { name: '現在在庫', value: `${item.stocks.length}個`, inline: true },
+          { name: '現在在庫', value: item.infinite ? '♾️ 無限' : `${item.stocks.length}個`, inline: true },
         );
 
       const row = new ActionRowBuilder().addComponents(
@@ -801,11 +893,14 @@ client.on(Events.InteractionCreate, async interaction => {
     // 1. チケット作成モーダル完了 -> チャンネル生成
     if (interaction.customId.startsWith('ticket_modal_')) {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const type = interaction.customId.replace('ticket_modal_', '');
+      const parts = interaction.customId.split('_'); // ['ticket', 'modal', type, catId]
+      const type = parts[2];
+      const catId = parts[3];
+
       const q1 = interaction.fields.getTextInputValue('ticket_q1');
       const q2 = interaction.fields.getTextInputValue('ticket_q2');
 
-      const typeNames = { buy: '購入', sell: '買取', ask: '質問' };
+      const typeNames = { buy: '販売', sell: '買取', ask: '質問' };
       const prefix = typeNames[type] || '相談';
 
       const overwrites = [
@@ -820,18 +915,23 @@ client.on(Events.InteractionCreate, async interaction => {
         });
       }
 
-      const ch = await guild.channels.create({
+      const createOptions = {
         name: `${prefix}-${interaction.user.username}`.slice(0, 30),
         type: ChannelType.GuildText,
         permissionOverwrites: overwrites,
-      });
+      };
+      if (catId && catId !== 'none' && guild.channels.cache.has(catId)) {
+        createOptions.parent = catId;
+      }
+
+      const ch = await guild.channels.create(createOptions);
 
       const embed = new EmbedBuilder()
-        .setColor(0x5865F2)
+        .setColor(type === 'buy' ? 0x2ECC71 : type === 'sell' ? 0xF1C40F : 0x5865F2)
         .setTitle(`🎫 ${prefix}チケット — ${interaction.user.tag}`)
         .addFields(
           { name: '📋 内容・希望商品', value: q1, inline: false },
-          { name: '💬 詳細・支払い方法', value: q2, inline: false },
+          { name: '💬 詳細・支払い/受取方法', value: q2, inline: false },
         )
         .setFooter({ text: '対応が完了したら下のボタンからチケットを閉じてください' });
 
@@ -852,23 +952,32 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 2. 自販機商品追加モーダル
+    // 2. 自販機商品追加モーダル（無限在庫対応）
     if (interaction.customId === 'vending_add_modal') {
       const name = interaction.fields.getTextInputValue('item_name').trim();
       const price = Math.max(0, parseInt(interaction.fields.getTextInputValue('item_price').replace(/[^0-9]/g, ''), 10) || 0);
+      const infRaw = (interaction.fields.getTextInputValue('item_infinite') || '').trim().toLowerCase();
+      const isInfinite = ['無限', '無制限', 'inf', 'infinite', 'true', '1'].includes(infRaw);
       const desc = interaction.fields.getTextInputValue('item_desc').trim();
-      const rawStocks = interaction.fields.getTextInputValue('item_stocks');
-      const newStocks = rawStocks.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const rawStocks = interaction.fields.getTextInputValue('item_stocks').trim();
 
-      // 同名商品があれば在庫追加、なければ新規ID作成
+      const newStocks = isInfinite
+        ? [rawStocks]
+        : rawStocks.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+
       let existing = Object.values(data.vending).find(i => i.name === name);
       if (existing) {
         existing.price = price;
+        existing.infinite = isInfinite;
         if (desc) existing.desc = desc;
-        existing.stocks.push(...newStocks);
+        if (isInfinite) {
+          existing.stocks = newStocks;
+        } else {
+          existing.stocks.push(...newStocks);
+        }
       } else {
         const id = `item_${Date.now().toString(36)}`;
-        data.vending[id] = { id, name, price, desc, stocks: newStocks };
+        data.vending[id] = { id, name, price, desc, stocks: newStocks, infinite: isInfinite };
         existing = data.vending[id];
       }
 
@@ -876,7 +985,9 @@ client.on(Events.InteractionCreate, async interaction => {
       await refreshAllVendingPanels(guild);
 
       await interaction.reply({
-        content: `✅ **${existing.name}** に在庫を **${newStocks.length}個** 追加しました！（合計在庫: **${existing.stocks.length}個** / 価格: ¥${existing.price}）`,
+        content: isInfinite
+          ? `✅ **${existing.name}** を **♾️ 無限在庫モード** で登録しました！（価格: ¥${existing.price}）`
+          : `✅ **${existing.name}** に在庫を **${newStocks.length}個** 追加しました！（合計在庫: **${existing.stocks.length}個** / 価格: ¥${existing.price}）`,
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -905,6 +1016,15 @@ client.on(Events.InteractionCreate, async interaction => {
   // D. ボタン操作
   // ------------------------------------------
   if (interaction.isButton()) {
+    // 0. 個別チケットパネルのボタン（販売 / 買取 / お問い合わせ）
+    if (interaction.customId.startsWith('ticket_open_btn_')) {
+      const parts = interaction.customId.split('_'); // ['ticket', 'open', 'btn', kind, catId]
+      const kind = parts[3];
+      const catId = parts[4];
+      await interaction.showModal(buildTicketModal(kind, catId));
+      return;
+    }
+
     // 1. 認証ボタン
     if (interaction.customId === 'verify_user_btn') {
       if (!data.config.verifyRoleId) {
@@ -943,7 +1063,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 3. 自販機：支払い確認＆DM自動納品
+    // 3. 自販機：支払い確認＆DM自動納品（無限在庫対応）
     if (interaction.customId.startsWith('vending_approve_')) {
       const isStaff = interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
         (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
@@ -954,17 +1074,19 @@ client.on(Events.InteractionCreate, async interaction => {
 
       const [, , itemId, buyerId] = interaction.customId.split('_');
       const item = data.vending[itemId];
-      if (!item || item.stocks.length === 0) {
+      if (!isItemAvailable(item)) {
         await interaction.reply({ content: '❌ この商品の在庫が0個のため納品できません。', flags: MessageFlags.Ephemeral });
         return;
       }
 
       await interaction.deferReply();
 
-      // 在庫を先頭から1つ取り出す
-      const deliveredContent = item.stocks.shift();
-      await saveGuildData(guild);
-      await refreshAllVendingPanels(guild);
+      // 無限在庫なら在庫を減らさず先頭データをコピー、通常在庫なら先頭から1つ消費
+      const deliveredContent = item.infinite ? item.stocks[0] : item.stocks.shift();
+      if (!item.infinite) {
+        await saveGuildData(guild);
+        await refreshAllVendingPanels(guild);
+      }
 
       // 購入者のDMへ送信
       let dmSuccess = true;
@@ -993,22 +1115,23 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       // ログチャンネルへ記録
+      const remainLabel = item.infinite ? '♾️ 無限' : `${item.stocks.length}個`;
       if (data.config.logChannelId) {
         try {
           const logCh = await guild.channels.fetch(data.config.logChannelId);
           await logCh.send({
-            content: `🧾 **自販機売上ログ** | 購入者: <@${buyerId}> | 商品: **${item.name}**（¥${item.price}）| 残り在庫: ${item.stocks.length}個`,
+            content: `🧾 **自販機売上ログ** | 購入者: <@${buyerId}> | 商品: **${item.name}**（¥${item.price}）| 残り在庫: ${remainLabel}`,
           });
         } catch {}
       }
 
       if (dmSuccess) {
         await interaction.editReply({
-          content: `✅ <@${buyerId}> さんのDMへ **${item.name}** を自動納品しました！（残り在庫: ${item.stocks.length}個）\n内容を確認したら「🔒 閉じる」でチャンネルを削除できます。`,
+          content: `✅ <@${buyerId}> さんのDMへ **${item.name}** を自動納品しました！（残り在庫: ${remainLabel}）\n内容を確認したら「🔒 閉じる」でチャンネルを削除できます。`,
         });
       } else {
         await interaction.editReply({
-          content: `⚠️ <@${buyerId}> さんがDMを拒否しているためDM送信できませんでした。\n（取り出した在庫データ: ||${deliveredContent}|| ）`,
+          content: `⚠️ <@${buyerId}> さんがDMを拒否しているためDM送信できませんでした。\n（納品データ: ||${deliveredContent}|| ）`,
         });
       }
       return;
@@ -1018,7 +1141,6 @@ client.on(Events.InteractionCreate, async interaction => {
     if (interaction.customId === 'ticket_close_btn') {
       await interaction.reply('🔒 5秒後にチケットを閉じて履歴ログを保存します...');
 
-      // ログチャンネルが設定されていれば会話履歴をtxtで保存
       if (data.config.logChannelId) {
         try {
           const logCh = await guild.channels.fetch(data.config.logChannelId);
