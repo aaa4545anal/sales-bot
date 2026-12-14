@@ -99,18 +99,6 @@ try {
 // ==========================================
 // 2. 永続データベース（複数自販機対応・Discord専用チャンネル保存方式）
 // ==========================================
-// guildId => {
-//   config: { staffRoleId, logChannelId, buyerRoleId, verifyRoleId, dbChannelId },
-//   machines: {
-//     [machineId]: {
-//       id,
-//       name,
-//       desc,
-//       items: { [itemId]: { id, name, price, desc, stocks: [], infinite: boolean } },
-//       panels: [{ channelId, messageId }]
-//     }
-//   }
-// }
 const store = new Map();
 
 function getGuildData(guildId) {
@@ -129,7 +117,6 @@ function getGuildData(guildId) {
   const data = store.get(guildId);
   if (!data.machines) data.machines = {};
 
-  // 旧バージョン（単一自販機）からの自動マイグレーション
   if (data.vending && Object.keys(data.vending).length > 0 && Object.keys(data.machines).length === 0) {
     const defaultId = 'vm_default';
     data.machines[defaultId] = {
@@ -200,7 +187,7 @@ async function loadAllGuildData(client) {
         const parsed = await res.json();
         parsed.config.dbChannelId = dbChannel.id;
         store.set(guild.id, parsed);
-        getGuildData(guild.id); // マイグレーション適用
+        getGuildData(guild.id);
         console.log(`[DB復元] ${guild.name} のデータを読み込みました`);
       }
     } catch (e) {
@@ -558,7 +545,7 @@ client.on(Events.InteractionCreate, async interaction => {
   const data = getGuildData(guild.id);
 
   // ------------------------------------------
-  // 0. オートコンプリート（自販機一覧を候補表示）
+  // 0. オートコンプリート
   // ------------------------------------------
   if (interaction.isAutocomplete()) {
     const focused = interaction.options.getFocused().toLowerCase();
@@ -732,7 +719,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 7. /自販機作成（複数作成対応）
+    // 7. /自販機作成
     if (cmd === '自販機作成') {
       const name = interaction.options.getString('自販機名').trim();
       const desc = interaction.options.getString('説明')?.trim() || '';
@@ -763,7 +750,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 8. /自販機商品追加（指定自販機＋無限在庫対応）
+    // 8. /自販機商品追加
     if (cmd === '自販機商品追加') {
       const machineId = interaction.options.getString('自販機');
       const machine = data.machines[machineId];
@@ -826,7 +813,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 9. /自販機設置（指定自販機を設置）
+    // 9. /自販機設置
     if (cmd === '自販機設置') {
       const machineId = interaction.options.getString('自販機');
       const machine = data.machines[machineId];
@@ -851,7 +838,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 10. /自販機在庫確認（自販機ごとの在庫確認・商品削除・自販機削除）
+    // 10. /自販機在庫確認
     if (cmd === '自販機在庫確認') {
       const machineId = interaction.options.getString('自販機');
       const deleteItemId = interaction.options.getString('削除する商品id');
@@ -984,7 +971,6 @@ client.on(Events.InteractionCreate, async interaction => {
   // B. セレクトメニュー操作
   // ------------------------------------------
   if (interaction.isStringSelectMenu()) {
-    // 統合チケットパネルからの選択
     if (interaction.customId.startsWith('ticket_create_select_')) {
       const catId = interaction.customId.replace('ticket_create_select_', '');
       const categoryType = interaction.values[0];
@@ -992,7 +978,6 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 複数自販機対応：商品選択 -> 専用購入チケット作成
     if (interaction.customId.startsWith('vending_select:')) {
       const machineId = interaction.customId.split(':')[1];
       const machine = data.machines[machineId];
@@ -1062,7 +1047,6 @@ client.on(Events.InteractionCreate, async interaction => {
   // C. モーダル送信処理
   // ------------------------------------------
   if (interaction.isModalSubmit()) {
-    // 1. チケット作成モーダル完了 -> チャンネル生成
     if (interaction.customId.startsWith('ticket_modal_')) {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const parts = interaction.customId.split('_');
@@ -1124,7 +1108,6 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 2. 自販機商品追加モーダル（指定自販機＋無限在庫対応）
     if (interaction.customId.startsWith('vending_add_modal:')) {
       const machineId = interaction.customId.split(':')[1];
       const machine = data.machines[machineId];
@@ -1173,7 +1156,6 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 3. お知らせ作成モーダル
     if (interaction.customId === 'announce_modal') {
       const title = interaction.fields.getTextInputValue('ann_title');
       const body = interaction.fields.getTextInputValue('ann_body');
@@ -1196,7 +1178,6 @@ client.on(Events.InteractionCreate, async interaction => {
   // D. ボタン操作
   // ------------------------------------------
   if (interaction.isButton()) {
-    // 0. 個別チケットパネルのボタン
     if (interaction.customId.startsWith('ticket_open_btn_')) {
       const parts = interaction.customId.split('_');
       const kind = parts[3];
@@ -1205,7 +1186,6 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 1. 認証ボタン
     if (interaction.customId === 'verify_user_btn') {
       if (!data.config.verifyRoleId) {
         await interaction.reply({ content: '⚠️ 管理者がまだ `/初期設定` で認証ロールを設定していません。', flags: MessageFlags.Ephemeral });
@@ -1220,7 +1200,6 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 2. チケット内で購入者ロール付与
     if (interaction.customId.startsWith('ticket_complete_role_')) {
       const isStaff = interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
         (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
@@ -1243,7 +1222,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 3. 複数自販機対応：支払い確認＆DM自動納品
+    // 3. 複数自販機対応：支払い確認＆DM自動納品（コピーしやすい別メッセージ送信版）
     if (interaction.customId.startsWith('vending_approve:')) {
       const isStaff = interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
         (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
@@ -1275,14 +1254,18 @@ client.on(Events.InteractionCreate, async interaction => {
         const dmEmbed = new EmbedBuilder()
           .setColor(0x2ECC71)
           .setTitle('🎉 ご購入ありがとうございます！（自動納品）')
+          .setDescription('📦 **納品データは以下のメッセージに送信しました**（タップ・長押しでそのままコピーできます）')
           .addFields(
             { name: 'サーバー', value: guild.name, inline: true },
             { name: '自販機', value: machine.name, inline: true },
             { name: '商品名', value: item.name, inline: true },
-            { name: '📦 納品データ', value: `\`\`\`\n${deliveredContent}\n\`\`\``, inline: false },
           )
           .setFooter({ text: '大切に保管してください' });
+
+        // 1通目: 購入明細Embed
         await buyerUser.send({ embeds: [dmEmbed] });
+        // 2通目: コピーしやすいように納品データ本体だけを単独テキスト送信
+        await buyerUser.send(deliveredContent);
       } catch {
         dmSuccess = false;
       }
@@ -1316,7 +1299,6 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 4. チケットを閉じる（会話ログをテキスト保存してから削除）
     if (interaction.customId === 'ticket_close_btn') {
       await interaction.reply('🔒 5秒後にチケットを閉じて履歴ログを保存します...');
 
