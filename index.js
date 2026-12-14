@@ -15,6 +15,8 @@ import {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
+  LabelBuilder,
+  FileUploadBuilder,
   ChannelType,
   PermissionFlagsBits,
 } from 'discord.js';
@@ -26,7 +28,7 @@ app.get('/', (_req, res) => res.send('alive'));
 app.listen(process.env.PORT || 3000);
 
 // ==========================================
-// 1. 実績用データ（既存ラインナップ＋自販機自動実績用レビュー）
+// 1. 自動実績用データ（/実績・/実績自動 用）
 // ==========================================
 const PRODUCTS = [
   {
@@ -83,15 +85,6 @@ const PRODUCTS = [
       '初めてのアカウント売却で不安でしたが、分かりやすく案内してくれました。',
     ],
   },
-];
-
-// 自販機購入時の自動実績用レビュープール
-const VENDING_AUTO_REVIEWS = [
-  '自販機で購入しましたが、対応が爆速ですぐにDMへ届きました！ありがとうございました！',
-  'スムーズに取引できて大満足です！また利用させていただきます。',
-  '安くて納品も一瞬でした！安心して購入できるショップです。',
-  '初めての利用でしたが丁寧に対応してもらえて助かりました！またお願いします！',
-  'コスパ最高です！すぐに使えました、ありがとうございます！',
 ];
 
 const pick = a => a[Math.floor(Math.random() * a.length)];
@@ -210,7 +203,7 @@ async function loadAllGuildData(client) {
 }
 
 // ==========================================
-// 3. 実績送信ロジック
+// 3. 実績送信ロジック（購入者アイコン＋スクショ対応）
 // ==========================================
 let recentProducts = [];
 let recentBuyers = [];
@@ -222,13 +215,15 @@ function pickWithoutRecent(list, recentList, getKey) {
 }
 
 async function sendAchievement(channel, fallbackUser, custom = null) {
-  let productName, reviewText, rating, buyerId;
+  let productName, reviewText, rating, buyerUser;
+  let screenshotAttachment = null;
 
   if (custom) {
     productName = custom.productName;
     reviewText = custom.reviewText;
     rating = custom.rating;
-    buyerId = custom.buyerId;
+    buyerUser = custom.buyerUser || fallbackUser;
+    screenshotAttachment = custom.screenshot || null;
   } else {
     const p = pickWithoutRecent(PRODUCTS, recentProducts, item => item.name);
     recentProducts = [p.name, ...recentProducts].slice(0, 2);
@@ -236,14 +231,16 @@ async function sendAchievement(channel, fallbackUser, custom = null) {
     reviewText = pick(p.reviews);
     rating = pick([5, 5, 5, 4, 4]);
 
-    let buyer = fallbackUser;
+    buyerUser = fallbackUser;
     try {
       const members = await channel.guild.members.fetch();
       const pool = [...members.values()].filter(m => !m.user.bot);
-      if (pool.length) buyer = pickWithoutRecent(pool, recentBuyers, m => m.id);
+      if (pool.length) {
+        const pickedMember = pickWithoutRecent(pool, recentBuyers, m => m.id);
+        buyerUser = pickedMember.user;
+      }
     } catch {}
-    buyerId = buyer.id;
-    recentBuyers = [buyerId, ...recentBuyers].slice(0, 2);
+    recentBuyers = [buyerUser.id, ...recentBuyers].slice(0, 2);
   }
 
   const stars = '★'.repeat(rating) + '☆'.repeat(5 - rating);
@@ -258,20 +255,95 @@ async function sendAchievement(channel, fallbackUser, custom = null) {
     .setTitle('💰 販売実績')
     .addFields(
       { name: 'サーバー', value: channel.guild.name, inline: false },
-      { name: '購入者', value: `<@${buyerId}>`, inline: false },
+      { name: '購入者', value: `<@${buyerUser.id}>`, inline: false },
       { name: '商品', value: productName, inline: false },
       { name: 'レビュー', value: `${stars}\n${reviewText}`, inline: false },
     )
     .setFooter({ text: `全サーバーの販売実績 | 今日 ${time}` });
 
   const payload = { embeds: [embed] };
-  if (FILES.length > 0) {
+
+  if (custom) {
+    const avatarUrl = buyerUser.displayAvatarURL({ extension: 'png', size: 256 });
+    embed.setThumbnail(avatarUrl);
+
+    if (screenshotAttachment && screenshotAttachment.url) {
+      embed.setImage(screenshotAttachment.url);
+    }
+  } else if (FILES.length > 0) {
     const imgName = pick(FILES);
     embed.setThumbnail(`attachment://${imgName}`);
     const file = new AttachmentBuilder(await readFile(`./images/${imgName}`), { name: imgName });
     payload.files = [file];
   }
+
   await channel.send(payload);
+}
+
+// ==========================================
+// 4. 「実績を記入（手動）」モーダル（担当者なし）
+// ==========================================
+function buildReviewModal(guildId, defaultProductName = '') {
+  const modal = new ModalBuilder()
+    .setCustomId(`review_submit_modal:${guildId}`)
+    .setTitle('実績を記入（手動）');
+
+  const productInput = new TextInputBuilder()
+    .setCustomId('rev_product')
+    .setStyle(TextInputStyle.Short)
+    .setPlaceholder('例：ご購入した商品名')
+    .setRequired(true);
+
+  if (defaultProductName) {
+    productInput.setValue(defaultProductName.slice(0, 100));
+  }
+
+  const ratingSelect = new StringSelectMenuBuilder()
+    .setCustomId('rev_rating')
+    .setPlaceholder('選択する')
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(
+      { label: '★', value: '1', emoji: '⭐' },
+      { label: '★★', value: '2', emoji: '⭐' },
+      { label: '★★★', value: '3', emoji: '⭐' },
+      { label: '★★★★', value: '4', emoji: '⭐' },
+      { label: '★★★★★', value: '5', emoji: '⭐' },
+    );
+
+  const reviewInput = new TextInputBuilder()
+    .setCustomId('rev_comment')
+    .setStyle(TextInputStyle.Paragraph)
+    .setPlaceholder('例：発送が早く、無事に商品を受け取れました。')
+    .setMaxLength(500)
+    .setRequired(true);
+
+  const fileUpload = new FileUploadBuilder()
+    .setCustomId('rev_screenshot')
+    .setMinValues(0)
+    .setMaxValues(1)
+    .setRequired(false);
+
+  modal.addLabelComponents(
+    new LabelBuilder()
+      .setLabel('商品名を記入')
+      .setDescription('購入した商品の名前を入力してください。入力した文字がそのまま商品名になります。')
+      .setTextInputComponent(productInput),
+    new LabelBuilder()
+      .setLabel('★評価1〜5')
+      .setDescription('商品に付ける星の数を選択してください。')
+      .setStringSelectMenuComponent(ratingSelect),
+    new LabelBuilder()
+      .setLabel('感想')
+      .setDescription('購入した感想を簡単に記入してください。')
+      .setTextInputComponent(reviewInput),
+    new LabelBuilder()
+      .setLabel('スクリーンショット')
+      .setDescription('任意です。アップロードしなくても投稿できます。')
+      .setFileUploadComponent(fileUpload)
+  );
+
+  return modal;
 }
 
 function generateActiveDelays(count) {
@@ -301,7 +373,7 @@ function clearAllTimers() {
 }
 
 // ==========================================
-// 4. 自販機パネル生成＆対象自販機の全パネル更新
+// 5. 自販機パネル生成＆対象自販機の全パネル更新
 // ==========================================
 function isItemAvailable(item) {
   return item && item.stocks.length > 0;
@@ -378,7 +450,7 @@ async function refreshMachinePanels(guild, machine) {
 }
 
 // ==========================================
-// 5. チケット用モーダル生成ヘルパー
+// 6. チケット用モーダル生成ヘルパー
 // ==========================================
 function buildTicketModal(categoryType, parentCategoryId = 'none') {
   const labels = {
@@ -413,7 +485,7 @@ function buildTicketModal(categoryType, parentCategoryId = 'none') {
 }
 
 // ==========================================
-// 6. Bot本体＆スラッシュコマンド定義
+// 7. Bot本体＆スラッシュコマンド定義
 // ==========================================
 const client = new Client({
   intents: [
@@ -440,21 +512,17 @@ client.once(Events.ClientReady, async c => {
       .setName('実績停止')
       .setDescription('予約中の自動送信をすべて停止します'),
     new SlashCommandBuilder()
-      .setName('実績指定')
-      .setDescription('商品・購入者・レビューを指定して実績を投稿します')
-      .addStringOption(o => o.setName('商品').setDescription('商品名').setRequired(true).addChoices(...PRODUCTS.map(p => ({ name: p.name, value: p.name }))))
-      .addUserOption(o => o.setName('購入者').setDescription('購入者').setRequired(true))
-      .addStringOption(o => o.setName('レビュー').setDescription('レビュー内容').setRequired(true))
-      .addIntegerOption(o => o.setName('星').setDescription('評価1〜5').setMinValue(1).setMaxValue(5).setRequired(false)),
+      .setName('実績記入')
+      .setDescription('購入者本人がフォームから実績レビュー・スクショを投稿します'),
 
     // --- 初期設定 ---
     new SlashCommandBuilder()
       .setName('初期設定')
-      .setDescription('スタッフロール・ログ保存先・実績自動投稿先・購入者ロールなどを設定します')
+      .setDescription('スタッフロール・ログ保存先・実績投稿先・購入者ロールなどを設定します')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
       .addRoleOption(o => o.setName('スタッフロール').setDescription('チケット対応を行う運営ロール').setRequired(false))
       .addChannelOption(o => o.setName('ログチャンネル').setDescription('チケット履歴や売上通知を送るチャンネル').addChannelTypes(ChannelType.GuildText).setRequired(false))
-      .addChannelOption(o => o.setName('実績チャンネル').setDescription('自販機購入時に販売実績を自動送信するチャンネル').addChannelTypes(ChannelType.GuildText).setRequired(false))
+      .addChannelOption(o => o.setName('実績チャンネル').setDescription('購入者が書いた実績レビューを投稿するチャンネル').addChannelTypes(ChannelType.GuildText).setRequired(false))
       .addRoleOption(o => o.setName('購入者ロール').setDescription('購入完了時に自動付与するロール').setRequired(false))
       .addRoleOption(o => o.setName('認証ロール').setDescription('認証パネルで付与するロール').setRequired(false)),
 
@@ -551,17 +619,15 @@ client.once(Events.ClientReady, async c => {
 });
 
 // ==========================================
-// 7. インタラクション処理
+// 8. インタラクション処理
 // ==========================================
 client.on(Events.InteractionCreate, async interaction => {
-  const guild = interaction.guild;
-  if (!guild) return;
-  const data = getGuildData(guild.id);
-
   // ------------------------------------------
   // 0. オートコンプリート
   // ------------------------------------------
   if (interaction.isAutocomplete()) {
+    if (!interaction.guild) return;
+    const data = getGuildData(interaction.guild.id);
     const focused = interaction.options.getFocused().toLowerCase();
     const machines = Object.values(data.machines);
     const choices = machines
@@ -579,6 +645,9 @@ client.on(Events.InteractionCreate, async interaction => {
   // A. スラッシュコマンド
   // ------------------------------------------
   if (interaction.isChatInputCommand()) {
+    const guild = interaction.guild;
+    if (!guild) return;
+    const data = getGuildData(guild.id);
     const cmd = interaction.commandName;
 
     // 1. /実績
@@ -624,16 +693,9 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 4. /実績指定
-    if (cmd === '実績指定') {
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      await sendAchievement(interaction.channel, interaction.user, {
-        productName: interaction.options.getString('商品'),
-        buyerId: interaction.options.getUser('購入者').id,
-        reviewText: interaction.options.getString('レビュー'),
-        rating: interaction.options.getInteger('星') ?? 5,
-      });
-      await interaction.deleteReply();
+    // 4. /実績記入（購入者本人が開くレビューモーダル）
+    if (cmd === '実績記入') {
+      await interaction.showModal(buildReviewModal(guild.id));
       return;
     }
 
@@ -659,7 +721,7 @@ client.on(Events.InteractionCreate, async interaction => {
         .addFields(
           { name: 'スタッフロール', value: data.config.staffRoleId ? `<@&${data.config.staffRoleId}>` : '未設定', inline: true },
           { name: 'ログチャンネル', value: data.config.logChannelId ? `<#${data.config.logChannelId}>` : '未設定', inline: true },
-          { name: '実績チャンネル（自販機連動）', value: data.config.achievementChannelId ? `<#${data.config.achievementChannelId}>` : '未設定', inline: true },
+          { name: '実績チャンネル', value: data.config.achievementChannelId ? `<#${data.config.achievementChannelId}>` : '未設定', inline: true },
           { name: '購入者ロール', value: data.config.buyerRoleId ? `<@&${data.config.buyerRoleId}>` : '未設定', inline: true },
           { name: '認証ロール', value: data.config.verifyRoleId ? `<@&${data.config.verifyRoleId}>` : '未設定', inline: true },
         );
@@ -988,6 +1050,10 @@ client.on(Events.InteractionCreate, async interaction => {
   // B. セレクトメニュー操作
   // ------------------------------------------
   if (interaction.isStringSelectMenu()) {
+    const guild = interaction.guild;
+    if (!guild) return;
+    const data = getGuildData(guild.id);
+
     if (interaction.customId.startsWith('ticket_create_select_')) {
       const catId = interaction.customId.replace('ticket_create_select_', '');
       const categoryType = interaction.values[0];
@@ -1064,6 +1130,62 @@ client.on(Events.InteractionCreate, async interaction => {
   // C. モーダル送信処理
   // ------------------------------------------
   if (interaction.isModalSubmit()) {
+    // 0. 購入者本人が入力した「実績を記入（手動）」モーダル送信（DM・サーバー両対応）
+    if (interaction.customId.startsWith('review_submit_modal:')) {
+      const targetGuildId = interaction.customId.split(':')[1];
+      const targetGuild = client.guilds.cache.get(targetGuildId) || interaction.guild;
+      if (!targetGuild) {
+        await interaction.reply({ content: '❌ 対象サーバーが見つかりませんでした。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      const gData = getGuildData(targetGuild.id);
+      const productName = interaction.fields.getTextInputValue('rev_product').trim();
+      const ratingValues = interaction.fields.getStringSelectValues('rev_rating');
+      const rating = Math.min(5, Math.max(1, parseInt(ratingValues?.[0] || '5', 10)));
+      const reviewText = interaction.fields.getTextInputValue('rev_comment').trim();
+      const uploadedFiles = interaction.fields.getUploadedFiles('rev_screenshot');
+      const screenshot = uploadedFiles && uploadedFiles.size > 0 ? uploadedFiles.first() : null;
+
+      let postChannel = null;
+      if (gData.config.achievementChannelId) {
+        try {
+          postChannel = await targetGuild.channels.fetch(gData.config.achievementChannelId);
+        } catch {}
+      }
+      if (!postChannel && interaction.channel && interaction.guild) {
+        postChannel = interaction.channel;
+      }
+
+      if (!postChannel) {
+        await interaction.reply({
+          content: '⚠️ 実績チャンネルが未設定のため投稿できませんでした。管理者に `/初期設定 実績チャンネル` の設定を依頼してください。',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+      await sendAchievement(postChannel, interaction.user, {
+        productName,
+        reviewText,
+        rating,
+        buyerUser: interaction.user,
+        screenshot,
+      });
+
+      await interaction.editReply({
+        content: `✅ レビューを投稿しました！ありがとうございます！ → <#${postChannel.id}>`,
+      });
+      return;
+    }
+
+    const guild = interaction.guild;
+    if (!guild) return;
+    const data = getGuildData(guild.id);
+
+    // 1. チケット作成モーダル完了 -> チャンネル生成
     if (interaction.customId.startsWith('ticket_modal_')) {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const parts = interaction.customId.split('_');
@@ -1106,16 +1228,20 @@ client.on(Events.InteractionCreate, async interaction => {
           { name: '📋 内容・希望商品', value: q1, inline: false },
           { name: '💬 詳細・支払い/受取方法', value: q2, inline: false },
         )
-        .setFooter({ text: '対応が完了したら下のボタンからチケットを閉じてください' });
+        .setFooter({ text: '取引完了後は「実績レビューを記入」ボタンから感想をご記入ください' });
 
       const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
+          .setCustomId(`open_review_modal:${guild.id}:${interaction.user.id}:${encodeURIComponent(q1.slice(0, 40))}`)
+          .setLabel('✍️ 実績レビューを記入（購入者用）')
+          .setStyle(ButtonStyle.Success),
+        new ButtonBuilder()
           .setCustomId(`ticket_complete_role_${interaction.user.id}`)
-          .setLabel('👑 購入者ロール付与（スタッフ用）')
+          .setLabel('👑 購入者ロール付与（スタッフ）')
           .setStyle(ButtonStyle.Primary),
         new ButtonBuilder()
           .setCustomId('ticket_close_btn')
-          .setLabel('🔒 チケットを閉じる（ログ保存）')
+          .setLabel('🔒 閉じる（ログ保存）')
           .setStyle(ButtonStyle.Danger)
       );
 
@@ -1125,6 +1251,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
+    // 2. 自販機商品追加モーダル
     if (interaction.customId.startsWith('vending_add_modal:')) {
       const machineId = interaction.customId.split(':')[1];
       const machine = data.machines[machineId];
@@ -1173,6 +1300,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
+    // 3. お知らせ作成モーダル
     if (interaction.customId === 'announce_modal') {
       const title = interaction.fields.getTextInputValue('ann_title');
       const body = interaction.fields.getTextInputValue('ann_body');
@@ -1195,6 +1323,30 @@ client.on(Events.InteractionCreate, async interaction => {
   // D. ボタン操作
   // ------------------------------------------
   if (interaction.isButton()) {
+    // 0. 購入者本人用「実績レビューを記入」ボタン（DM・チケット・自販機チャンネル共通）
+    if (interaction.customId.startsWith('open_review_modal:')) {
+      const parts = interaction.customId.split(':');
+      const targetGuildId = parts[1];
+      const expectedBuyerId = parts[2];
+      const defaultProduct = parts[3] ? decodeURIComponent(parts[3]) : '';
+
+      if (expectedBuyerId && expectedBuyerId !== 'any' && interaction.user.id !== expectedBuyerId) {
+        await interaction.reply({
+          content: '❌ このボタンは購入した本人だけが押せます。',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      await interaction.showModal(buildReviewModal(targetGuildId, defaultProduct));
+      return;
+    }
+
+    const guild = interaction.guild;
+    if (!guild) return;
+    const data = getGuildData(guild.id);
+
+    // 1. 個別チケットパネルのボタン
     if (interaction.customId.startsWith('ticket_open_btn_')) {
       const parts = interaction.customId.split('_');
       const kind = parts[3];
@@ -1203,6 +1355,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
+    // 2. 認証ボタン
     if (interaction.customId === 'verify_user_btn') {
       if (!data.config.verifyRoleId) {
         await interaction.reply({ content: '⚠️ 管理者がまだ `/初期設定` で認証ロールを設定していません。', flags: MessageFlags.Ephemeral });
@@ -1217,6 +1370,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
+    // 3. チケット内で購入者ロール付与
     if (interaction.customId.startsWith('ticket_complete_role_')) {
       const isStaff = interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
         (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
@@ -1239,7 +1393,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 3. 複数自販機対応：支払い確認＆DM自動納品＆販売実績自動送信
+    // 4. 複数自販機対応：支払い確認＆DM自動納品（レビュー記入ボタンを購入者＆DMに送る）
     if (interaction.customId.startsWith('vending_approve:')) {
       const isStaff = interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
         (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
@@ -1265,13 +1419,20 @@ client.on(Events.InteractionCreate, async interaction => {
         await refreshMachinePanels(guild, machine);
       }
 
+      const reviewBtnRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`open_review_modal:${guild.id}:${buyerId}:${encodeURIComponent(item.name.slice(0, 40))}`)
+          .setLabel('✍️ 実績レビューを記入する')
+          .setStyle(ButtonStyle.Success)
+      );
+
       let dmSuccess = true;
       try {
         const buyerUser = await client.users.fetch(buyerId);
         const dmEmbed = new EmbedBuilder()
           .setColor(0x2ECC71)
           .setTitle('🎉 ご購入ありがとうございます！（自動納品）')
-          .setDescription('📦 **納品データは以下のメッセージに送信しました**（タップ・長押しでそのままコピーできます）')
+          .setDescription('📦 **納品データは以下のメッセージに送信しました**（長押しでそのままコピーできます）\nよろしければ下のボタンからレビューのご協力をお願いします！')
           .addFields(
             { name: 'サーバー', value: guild.name, inline: true },
             { name: '自販機', value: machine.name, inline: true },
@@ -1279,7 +1440,7 @@ client.on(Events.InteractionCreate, async interaction => {
           )
           .setFooter({ text: '大切に保管してください' });
 
-        await buyerUser.send({ embeds: [dmEmbed] });
+        await buyerUser.send({ embeds: [dmEmbed], components: [reviewBtnRow] });
         await buyerUser.send(deliveredContent);
       } catch {
         dmSuccess = false;
@@ -1302,39 +1463,21 @@ client.on(Events.InteractionCreate, async interaction => {
         } catch {}
       }
 
-      // 実績チャンネルが設定されていれば自動で実績を投稿
-      let achPosted = false;
-      if (data.config.achievementChannelId) {
-        try {
-          const achCh = await guild.channels.fetch(data.config.achievementChannelId);
-          await sendAchievement(achCh, interaction.user, {
-            productName: item.name,
-            buyerId,
-            reviewText: pick(VENDING_AUTO_REVIEWS),
-            rating: 5,
-          });
-          achPosted = true;
-        } catch (e) {
-          console.error('自販機実績自動投稿エラー:', e);
-        }
-      }
-
-      const achNote = achPosted
-        ? `\n📊 <#${data.config.achievementChannelId}> に販売実績を自動送信しました！`
-        : '';
-
       if (dmSuccess) {
         await interaction.editReply({
-          content: `✅ <@${buyerId}> さんのDMへ **${item.name}** を自動納品しました！（残り在庫: ${remainLabel}）${achNote}\n内容を確認したら「🔒 閉じる」でチャンネルを削除できます。`,
+          content: `✅ <@${buyerId}> さんのDMへ **${item.name}** を自動納品しました！（残り在庫: ${remainLabel}）\n<@${buyerId}> さんは下のボタン（またはDMのボタン）から実績レビューを記入できます！`,
+          components: [reviewBtnRow],
         });
       } else {
         await interaction.editReply({
-          content: `⚠️ <@${buyerId}> さんがDMを拒否しているためDM送信できませんでした。\n（納品データ: ||${deliveredContent}|| ）${achNote}`,
+          content: `⚠️ <@${buyerId}> さんがDMを拒否しているためDM送信できませんでした。\n（納品データ: ||${deliveredContent}|| ）\n下のボタンから実績レビューを記入できます！`,
+          components: [reviewBtnRow],
         });
       }
       return;
     }
 
+    // 5. チケットを閉じる（会話ログをテキスト保存してから削除）
     if (interaction.customId === 'ticket_close_btn') {
       await interaction.reply('🔒 5秒後にチケットを閉じて履歴ログを保存します...');
 
