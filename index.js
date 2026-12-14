@@ -97,12 +97,19 @@ try {
 }
 
 // ==========================================
-// 2. 永続データベース（Discord専用チャンネル保存方式）
+// 2. 永続データベース（複数自販機対応・Discord専用チャンネル保存方式）
 // ==========================================
 // guildId => {
 //   config: { staffRoleId, logChannelId, buyerRoleId, verifyRoleId, dbChannelId },
-//   vending: { [itemId]: { id, name, price, desc, stocks: [], infinite: boolean } },
-//   vendingPanels: [{ channelId, messageId }]
+//   machines: {
+//     [machineId]: {
+//       id,
+//       name,
+//       desc,
+//       items: { [itemId]: { id, name, price, desc, stocks: [], infinite: boolean } },
+//       panels: [{ channelId, messageId }]
+//     }
+//   }
 // }
 const store = new Map();
 
@@ -116,11 +123,27 @@ function getGuildData(guildId) {
         verifyRoleId: null,
         dbChannelId: null,
       },
-      vending: {},
-      vendingPanels: [],
+      machines: {},
     });
   }
-  return store.get(guildId);
+  const data = store.get(guildId);
+  if (!data.machines) data.machines = {};
+
+  // 旧バージョン（単一自販機）からの自動マイグレーション
+  if (data.vending && Object.keys(data.vending).length > 0 && Object.keys(data.machines).length === 0) {
+    const defaultId = 'vm_default';
+    data.machines[defaultId] = {
+      id: defaultId,
+      name: 'メイン自販機',
+      desc: '下のメニューから購入したい商品を選んでください。\nお支払い確認後、**DMへ自動納品**されます！',
+      items: data.vending,
+      panels: data.vendingPanels || [],
+    };
+    delete data.vending;
+    delete data.vendingPanels;
+  }
+
+  return data;
 }
 
 async function saveGuildData(guild) {
@@ -177,6 +200,7 @@ async function loadAllGuildData(client) {
         const parsed = await res.json();
         parsed.config.dbChannelId = dbChannel.id;
         store.set(guild.id, parsed);
+        getGuildData(guild.id); // マイグレーション適用
         console.log(`[DB復元] ${guild.name} のデータを読み込みました`);
       }
     } catch (e) {
@@ -277,23 +301,22 @@ function clearAllTimers() {
 }
 
 // ==========================================
-// 4. 自販機パネル生成＆全パネル自動更新（無限在庫対応）
+// 4. 自販機パネル生成＆対象自販機の全パネル更新
 // ==========================================
 function isItemAvailable(item) {
   return item && item.stocks.length > 0;
 }
 
-function buildVendingPayload(guild) {
-  const data = getGuildData(guild.id);
-  const items = Object.values(data.vending);
+function buildVendingPayload(guild, machine) {
+  const items = Object.values(machine.items || {});
 
   const embed = new EmbedBuilder()
     .setColor(0x2ECC71)
-    .setTitle('🏪 自動販売機（24時間即時対応）')
+    .setTitle(`🏪 ${machine.name}`)
     .setDescription(
       items.length === 0
         ? '現在販売中の商品はありません。'
-        : '下のメニューから購入したい商品を選んでください。\nお支払い確認後、**DMへ自動納品**されます！'
+        : (machine.desc || '下のメニューから購入したい商品を選んでください。\nお支払い確認後、**DMへ自動納品**されます！')
     )
     .setFooter({ text: `${guild.name} | 在庫はリアルタイム更新されます` });
 
@@ -323,8 +346,8 @@ function buildVendingPayload(guild) {
   }
 
   const select = new StringSelectMenuBuilder()
-    .setCustomId('vending_select')
-    .setPlaceholder('🛒 購入する商品を選択してください')
+    .setCustomId(`vending_select:${machine.id}`)
+    .setPlaceholder(`🛒 ${machine.name} から商品を選択`)
     .addOptions(
       availableItems.slice(0, 25).map(item => ({
         label: `${item.name}（¥${item.price.toLocaleString('ja-JP')}）`,
@@ -339,12 +362,11 @@ function buildVendingPayload(guild) {
   };
 }
 
-async function refreshAllVendingPanels(guild) {
-  const data = getGuildData(guild.id);
-  const payload = buildVendingPayload(guild);
+async function refreshMachinePanels(guild, machine) {
+  const payload = buildVendingPayload(guild, machine);
   const validPanels = [];
 
-  for (const p of data.vendingPanels) {
+  for (const p of machine.panels || []) {
     try {
       const ch = await guild.channels.fetch(p.channelId);
       const msg = await ch.messages.fetch(p.messageId);
@@ -352,7 +374,7 @@ async function refreshAllVendingPanels(guild) {
       validPanels.push(p);
     } catch {}
   }
-  data.vendingPanels = validPanels;
+  machine.panels = validPanels;
 }
 
 // ==========================================
@@ -435,7 +457,7 @@ client.once(Events.ClientReady, async c => {
       .addRoleOption(o => o.setName('購入者ロール').setDescription('購入完了時に自動付与するロール').setRequired(false))
       .addRoleOption(o => o.setName('認証ロール').setDescription('認証パネルで付与するロール').setRequired(false)),
 
-    // --- チケット系（販売・買取・お問い合わせ個別作成対応） ---
+    // --- チケット系 ---
     new SlashCommandBuilder()
       .setName('チケットパネル')
       .setDescription('販売・買取・お問い合わせなどのチケット作成パネルを設置します')
@@ -462,20 +484,51 @@ client.once(Events.ClientReady, async c => {
       .addStringOption(o => o.setName('タイトル').setDescription('パネルのタイトル（省略時は自動設定）').setRequired(false))
       .addStringOption(o => o.setName('説明').setDescription('パネルの説明文（省略時は自動設定）').setRequired(false)),
 
-    // --- 自販機系 ---
+    // --- 複数自販機系 ---
+    new SlashCommandBuilder()
+      .setName('自販機作成')
+      .setDescription('新しい自動販売機を作成します（何個でも作成可能）')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o => o.setName('自販機名').setDescription('例: サブスク自販機 / ゲーム垢自販機').setRequired(true))
+      .addStringOption(o => o.setName('説明').setDescription('パネルに表示する説明文（省略可）').setRequired(false)),
+
     new SlashCommandBuilder()
       .setName('自販機商品追加')
-      .setDescription('自販機に商品を登録・在庫を追加します（無限在庫にも対応）')
-      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+      .setDescription('指定した自販機に商品を登録・在庫を追加します（無限在庫対応）')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o =>
+        o
+          .setName('自販機')
+          .setDescription('商品を追加する自販機を選択してください')
+          .setRequired(true)
+          .setAutocomplete(true)
+      ),
+
     new SlashCommandBuilder()
       .setName('自販機設置')
-      .setDescription('このチャンネルに自動販売機パネルを設置します')
-      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+      .setDescription('指定した自動販売機パネルをこのチャンネルに設置します')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o =>
+        o
+          .setName('自販機')
+          .setDescription('設置する自販機を選択してください')
+          .setRequired(true)
+          .setAutocomplete(true)
+      ),
+
     new SlashCommandBuilder()
       .setName('自販機在庫確認')
-      .setDescription('登録中の自販機商品と在庫一覧を確認・削除します')
+      .setDescription('全自販機の商品・在庫一覧を確認、または商品・自販機を削除します')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
-      .addStringOption(o => o.setName('削除する商品id').setDescription('商品を丸ごと削除したい場合のみ商品IDを入力').setRequired(false)),
+      .addStringOption(o =>
+        o
+          .setName('自販機')
+          .setDescription('特定の自販機だけ確認・削除したい場合に選択')
+          .setRequired(false)
+          .setAutocomplete(true)
+      )
+      .addStringOption(o => o.setName('削除する商品id').setDescription('商品を1つ削除したい場合のみ商品IDを入力').setRequired(false))
+      .addBooleanOption(o => o.setName('自販機ごと削除').setDescription('Trueにすると選択した自販機を丸ごと削除します').setRequired(false)),
 
     // --- 認証・お知らせ ---
     new SlashCommandBuilder()
@@ -490,7 +543,7 @@ client.once(Events.ClientReady, async c => {
 
   try {
     await c.application.commands.set(commands);
-    console.log('全11個のスラッシュコマンドを登録しました');
+    console.log('全12個のスラッシュコマンドを登録しました');
   } catch (err) {
     console.error('コマンド登録エラー:', err);
   }
@@ -503,6 +556,23 @@ client.on(Events.InteractionCreate, async interaction => {
   const guild = interaction.guild;
   if (!guild) return;
   const data = getGuildData(guild.id);
+
+  // ------------------------------------------
+  // 0. オートコンプリート（自販機一覧を候補表示）
+  // ------------------------------------------
+  if (interaction.isAutocomplete()) {
+    const focused = interaction.options.getFocused().toLowerCase();
+    const machines = Object.values(data.machines);
+    const choices = machines
+      .filter(m => m.name.toLowerCase().includes(focused))
+      .slice(0, 25)
+      .map(m => ({
+        name: `${m.name}（商品数: ${Object.keys(m.items || {}).length}件）`,
+        value: m.id,
+      }));
+    await interaction.respond(choices);
+    return;
+  }
 
   // ------------------------------------------
   // A. スラッシュコマンド
@@ -593,7 +663,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 6. /チケットパネル（販売・買取・お問い合わせ個別作成対応）
+    // 6. /チケットパネル
     if (cmd === 'チケットパネル') {
       const kind = interaction.options.getString('種類');
       const categoryCh = interaction.options.getChannel('作成先カテゴリ');
@@ -662,11 +732,52 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 7. /自販機商品追加（無限在庫対応モーダル）
+    // 7. /自販機作成（複数作成対応）
+    if (cmd === '自販機作成') {
+      const name = interaction.options.getString('自販機名').trim();
+      const desc = interaction.options.getString('説明')?.trim() || '';
+
+      const existing = Object.values(data.machines).find(m => m.name === name);
+      if (existing) {
+        await interaction.reply({
+          content: `⚠️ 「**${name}**」という名前の自販機はすでに存在します。別の名前を指定してください。`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      const id = `vm_${Date.now().toString(36)}`;
+      data.machines[id] = {
+        id,
+        name,
+        desc,
+        items: {},
+        panels: [],
+      };
+      await saveGuildData(guild);
+
+      await interaction.reply({
+        content: `✅ 新しい自動販売機「**${name}**」を作成しました！\n続けて \`/自販機商品追加 自販機:${name}\` で商品を追加し、\`/自販機設置 自販機:${name}\` でチャンネルに設置できます。`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    // 8. /自販機商品追加（指定自販機＋無限在庫対応）
     if (cmd === '自販機商品追加') {
+      const machineId = interaction.options.getString('自販機');
+      const machine = data.machines[machineId];
+      if (!machine) {
+        await interaction.reply({
+          content: '❌ 指定された自販機が見つかりません。先に `/自販機作成` で自販機を作成してください。',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
       const modal = new ModalBuilder()
-        .setCustomId('vending_add_modal')
-        .setTitle('🏪 自販機商品の登録・在庫補充');
+        .setCustomId(`vending_add_modal:${machineId}`)
+        .setTitle(`🏪 ${machine.name} — 商品登録`.slice(0, 45));
 
       modal.addComponents(
         new ActionRowBuilder().addComponents(
@@ -715,45 +826,102 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 8. /自販機設置
+    // 9. /自販機設置（指定自販機を設置）
     if (cmd === '自販機設置') {
-      const payload = buildVendingPayload(guild);
+      const machineId = interaction.options.getString('自販機');
+      const machine = data.machines[machineId];
+      if (!machine) {
+        await interaction.reply({
+          content: '❌ 指定された自販機が見つかりません。先に `/自販機作成` で自販機を作成してください。',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      const payload = buildVendingPayload(guild, machine);
       const msg = await interaction.channel.send(payload);
-      data.vendingPanels.push({ channelId: interaction.channel.id, messageId: msg.id });
+      if (!machine.panels) machine.panels = [];
+      machine.panels.push({ channelId: interaction.channel.id, messageId: msg.id });
       await saveGuildData(guild);
-      await interaction.reply({ content: '✅ 自動販売機パネルを設置しました！', flags: MessageFlags.Ephemeral });
-      return;
-    }
 
-    // 9. /自販機在庫確認
-    if (cmd === '自販機在庫確認') {
-      const deleteId = interaction.options.getString('削除する商品id');
-      if (deleteId && data.vending[deleteId]) {
-        const deletedName = data.vending[deleteId].name;
-        delete data.vending[deleteId];
-        await saveGuildData(guild);
-        await refreshAllVendingPanels(guild);
-        await interaction.reply({ content: `🗑️ 商品「**${deletedName}**」を削除しました。`, flags: MessageFlags.Ephemeral });
-        return;
-      }
-
-      const items = Object.values(data.vending);
-      if (items.length === 0) {
-        await interaction.reply({ content: '現在登録されている自販機商品はありません。`/自販機商品追加` から登録できます。', flags: MessageFlags.Ephemeral });
-        return;
-      }
-
-      const lines = items.map(
-        i => `• **${i.name}**（ID: \`${i.id}\`）| ¥${i.price} | 在庫: **${i.infinite ? '♾️ 無限' : `${i.stocks.length}個`}**`
-      );
       await interaction.reply({
-        content: `📦 **現在の自販機在庫一覧**\n${lines.join('\n')}\n\n※商品を消す場合は \`/自販機在庫確認 削除する商品id:ID\` を実行してください。`,
+        content: `✅ 「**${machine.name}**」のパネルをこのチャンネルに設置しました！`,
         flags: MessageFlags.Ephemeral,
       });
       return;
     }
 
-    // 10. /認証パネル
+    // 10. /自販機在庫確認（自販機ごとの在庫確認・商品削除・自販機削除）
+    if (cmd === '自販機在庫確認') {
+      const machineId = interaction.options.getString('自販機');
+      const deleteItemId = interaction.options.getString('削除する商品id');
+      const deleteMachine = interaction.options.getBoolean('自販機ごと削除');
+
+      if (deleteMachine) {
+        if (!machineId || !data.machines[machineId]) {
+          await interaction.reply({ content: '⚠️ 削除する `自販機` を選択してください。', flags: MessageFlags.Ephemeral });
+          return;
+        }
+        const mName = data.machines[machineId].name;
+        delete data.machines[machineId];
+        await saveGuildData(guild);
+        await interaction.reply({ content: `🗑️ 自販機「**${mName}**」を削除しました。`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      if (deleteItemId) {
+        let deleted = false;
+        for (const m of Object.values(data.machines)) {
+          if (m.items && m.items[deleteItemId]) {
+            const deletedName = m.items[deleteItemId].name;
+            delete m.items[deleteItemId];
+            await saveGuildData(guild);
+            await refreshMachinePanels(guild, m);
+            await interaction.reply({
+              content: `🗑️ 「${m.name}」から商品「**${deletedName}**」を削除しました。`,
+              flags: MessageFlags.Ephemeral,
+            });
+            deleted = true;
+            break;
+          }
+        }
+        if (!deleted) {
+          await interaction.reply({ content: '❌ 指定された商品IDが見つかりませんでした。', flags: MessageFlags.Ephemeral });
+        }
+        return;
+      }
+
+      const targetMachines = machineId && data.machines[machineId]
+        ? [data.machines[machineId]]
+        : Object.values(data.machines);
+
+      if (targetMachines.length === 0) {
+        await interaction.reply({
+          content: '現在作成されている自販機はありません。`/自販機作成` から作成できます。',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      const sections = targetMachines.map(m => {
+        const items = Object.values(m.items || {});
+        if (items.length === 0) {
+          return `### 🏪 ${m.name}\n（商品はまだ登録されていません）`;
+        }
+        const itemLines = items.map(
+          i => `• **${i.name}**（ID: \`${i.id}\`）| ¥${i.price} | 在庫: **${i.infinite ? '♾️ 無限' : `${i.stocks.length}個`}**`
+        );
+        return `### 🏪 ${m.name}\n${itemLines.join('\n')}`;
+      });
+
+      await interaction.reply({
+        content: `📦 **自販機・在庫一覧**\n${sections.join('\n\n')}\n\n※商品を消す場合は \`削除する商品id\` にIDを指定して実行してください。`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    // 11. /認証パネル
     if (cmd === '認証パネル') {
       const embed = new EmbedBuilder()
         .setColor(0x2ECC71)
@@ -774,7 +942,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 11. /お知らせ
+    // 12. /お知らせ
     if (cmd === 'お知らせ') {
       const modal = new ModalBuilder()
         .setCustomId('announce_modal')
@@ -824,13 +992,16 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 自販機商品選択 -> 専用購入チケット作成
-    if (interaction.customId === 'vending_select') {
+    // 複数自販機対応：商品選択 -> 専用購入チケット作成
+    if (interaction.customId.startsWith('vending_select:')) {
+      const machineId = interaction.customId.split(':')[1];
+      const machine = data.machines[machineId];
       const itemId = interaction.values[0];
-      const item = data.vending[itemId];
-      if (!isItemAvailable(item)) {
+      const item = machine?.items?.[itemId];
+
+      if (!machine || !isItemAvailable(item)) {
         await interaction.reply({ content: '❌ 申し訳ありません、この商品はたった今売り切れました。', flags: MessageFlags.Ephemeral });
-        await refreshAllVendingPanels(guild);
+        if (machine) await refreshMachinePanels(guild, machine);
         return;
       }
 
@@ -851,18 +1022,19 @@ client.on(Events.InteractionCreate, async interaction => {
       const ch = await guild.channels.create({
         name: `購入-${interaction.user.username}`.slice(0, 30),
         type: ChannelType.GuildText,
-        topic: `vending:${itemId}:${interaction.user.id}`,
+        topic: `vending:${machineId}:${itemId}:${interaction.user.id}`,
         permissionOverwrites: overwrites,
       });
 
       const embed = new EmbedBuilder()
         .setColor(0x2ECC71)
-        .setTitle('🛒 自動販売機 — お支払い手続き')
+        .setTitle(`🛒 ${machine.name} — お支払い手続き`)
         .setDescription(
           `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
           `運営スタッフがお支払いを確認次第、下のボタンを押すと**DMへ商品が自動納品**されます。`
         )
         .addFields(
+          { name: '自販機', value: machine.name, inline: true },
           { name: '購入商品', value: item.name, inline: true },
           { name: 'お支払い金額', value: `**¥${item.price.toLocaleString('ja-JP')}**`, inline: true },
           { name: '現在在庫', value: item.infinite ? '♾️ 無限' : `${item.stocks.length}個`, inline: true },
@@ -870,7 +1042,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
       const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
-          .setCustomId(`vending_approve_${itemId}_${interaction.user.id}`)
+          .setCustomId(`vending_approve:${machineId}:${itemId}:${interaction.user.id}`)
           .setLabel('✅ 支払い確認・自動納品（スタッフ用）')
           .setStyle(ButtonStyle.Success),
         new ButtonBuilder()
@@ -893,7 +1065,7 @@ client.on(Events.InteractionCreate, async interaction => {
     // 1. チケット作成モーダル完了 -> チャンネル生成
     if (interaction.customId.startsWith('ticket_modal_')) {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const parts = interaction.customId.split('_'); // ['ticket', 'modal', type, catId]
+      const parts = interaction.customId.split('_');
       const type = parts[2];
       const catId = parts[3];
 
@@ -952,8 +1124,15 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 2. 自販機商品追加モーダル（無限在庫対応）
-    if (interaction.customId === 'vending_add_modal') {
+    // 2. 自販機商品追加モーダル（指定自販機＋無限在庫対応）
+    if (interaction.customId.startsWith('vending_add_modal:')) {
+      const machineId = interaction.customId.split(':')[1];
+      const machine = data.machines[machineId];
+      if (!machine) {
+        await interaction.reply({ content: '❌ 対象の自販機が見つかりませんでした。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
       const name = interaction.fields.getTextInputValue('item_name').trim();
       const price = Math.max(0, parseInt(interaction.fields.getTextInputValue('item_price').replace(/[^0-9]/g, ''), 10) || 0);
       const infRaw = (interaction.fields.getTextInputValue('item_infinite') || '').trim().toLowerCase();
@@ -965,7 +1144,8 @@ client.on(Events.InteractionCreate, async interaction => {
         ? [rawStocks]
         : rawStocks.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 
-      let existing = Object.values(data.vending).find(i => i.name === name);
+      if (!machine.items) machine.items = {};
+      let existing = Object.values(machine.items).find(i => i.name === name);
       if (existing) {
         existing.price = price;
         existing.infinite = isInfinite;
@@ -977,17 +1157,17 @@ client.on(Events.InteractionCreate, async interaction => {
         }
       } else {
         const id = `item_${Date.now().toString(36)}`;
-        data.vending[id] = { id, name, price, desc, stocks: newStocks, infinite: isInfinite };
-        existing = data.vending[id];
+        machine.items[id] = { id, name, price, desc, stocks: newStocks, infinite: isInfinite };
+        existing = machine.items[id];
       }
 
       await saveGuildData(guild);
-      await refreshAllVendingPanels(guild);
+      await refreshMachinePanels(guild, machine);
 
       await interaction.reply({
         content: isInfinite
-          ? `✅ **${existing.name}** を **♾️ 無限在庫モード** で登録しました！（価格: ¥${existing.price}）`
-          : `✅ **${existing.name}** に在庫を **${newStocks.length}個** 追加しました！（合計在庫: **${existing.stocks.length}個** / 価格: ¥${existing.price}）`,
+          ? `✅ 「**${machine.name}**」に **${existing.name}** を **♾️ 無限在庫モード** で登録しました！（価格: ¥${existing.price}）`
+          : `✅ 「**${machine.name}**」の **${existing.name}** に在庫を **${newStocks.length}個** 追加しました！（合計在庫: **${existing.stocks.length}個** / 価格: ¥${existing.price}）`,
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -1016,9 +1196,9 @@ client.on(Events.InteractionCreate, async interaction => {
   // D. ボタン操作
   // ------------------------------------------
   if (interaction.isButton()) {
-    // 0. 個別チケットパネルのボタン（販売 / 買取 / お問い合わせ）
+    // 0. 個別チケットパネルのボタン
     if (interaction.customId.startsWith('ticket_open_btn_')) {
-      const parts = interaction.customId.split('_'); // ['ticket', 'open', 'btn', kind, catId]
+      const parts = interaction.customId.split('_');
       const kind = parts[3];
       const catId = parts[4];
       await interaction.showModal(buildTicketModal(kind, catId));
@@ -1063,8 +1243,8 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 3. 自販機：支払い確認＆DM自動納品（無限在庫対応）
-    if (interaction.customId.startsWith('vending_approve_')) {
+    // 3. 複数自販機対応：支払い確認＆DM自動納品
+    if (interaction.customId.startsWith('vending_approve:')) {
       const isStaff = interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
         (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
       if (!isStaff) {
@@ -1072,23 +1252,23 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
-      const [, , itemId, buyerId] = interaction.customId.split('_');
-      const item = data.vending[itemId];
-      if (!isItemAvailable(item)) {
+      const [, machineId, itemId, buyerId] = interaction.customId.split(':');
+      const machine = data.machines[machineId];
+      const item = machine?.items?.[itemId];
+
+      if (!machine || !isItemAvailable(item)) {
         await interaction.reply({ content: '❌ この商品の在庫が0個のため納品できません。', flags: MessageFlags.Ephemeral });
         return;
       }
 
       await interaction.deferReply();
 
-      // 無限在庫なら在庫を減らさず先頭データをコピー、通常在庫なら先頭から1つ消費
       const deliveredContent = item.infinite ? item.stocks[0] : item.stocks.shift();
       if (!item.infinite) {
         await saveGuildData(guild);
-        await refreshAllVendingPanels(guild);
+        await refreshMachinePanels(guild, machine);
       }
 
-      // 購入者のDMへ送信
       let dmSuccess = true;
       try {
         const buyerUser = await client.users.fetch(buyerId);
@@ -1097,6 +1277,7 @@ client.on(Events.InteractionCreate, async interaction => {
           .setTitle('🎉 ご購入ありがとうございます！（自動納品）')
           .addFields(
             { name: 'サーバー', value: guild.name, inline: true },
+            { name: '自販機', value: machine.name, inline: true },
             { name: '商品名', value: item.name, inline: true },
             { name: '📦 納品データ', value: `\`\`\`\n${deliveredContent}\n\`\`\``, inline: false },
           )
@@ -1106,7 +1287,6 @@ client.on(Events.InteractionCreate, async interaction => {
         dmSuccess = false;
       }
 
-      // 購入者ロール自動付与
       if (data.config.buyerRoleId) {
         try {
           const m = await guild.members.fetch(buyerId);
@@ -1114,13 +1294,12 @@ client.on(Events.InteractionCreate, async interaction => {
         } catch {}
       }
 
-      // ログチャンネルへ記録
       const remainLabel = item.infinite ? '♾️ 無限' : `${item.stocks.length}個`;
       if (data.config.logChannelId) {
         try {
           const logCh = await guild.channels.fetch(data.config.logChannelId);
           await logCh.send({
-            content: `🧾 **自販機売上ログ** | 購入者: <@${buyerId}> | 商品: **${item.name}**（¥${item.price}）| 残り在庫: ${remainLabel}`,
+            content: `🧾 **自販機売上ログ** | 自販機: **${machine.name}** | 購入者: <@${buyerId}> | 商品: **${item.name}**（¥${item.price}）| 残り在庫: ${remainLabel}`,
           });
         } catch {}
       }
