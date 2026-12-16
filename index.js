@@ -22,13 +22,14 @@ import {
 } from 'discord.js';
 
 const TOKEN = process.env.TOKEN;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 
 const app = express();
 app.get('/', (_req, res) => res.send('alive'));
 app.listen(process.env.PORT || 3000);
 
 // ==========================================
-// 1. 自動実績用データ（/実績・/実績自動 用）
+// 1. 自動実績用データ（AI未設定時・フォールバック用）
 // ==========================================
 const PRODUCTS = [
   {
@@ -149,7 +150,74 @@ try {
 }
 
 // ==========================================
-// 2. 永続データベース（自販機・仲介進行データ保存）
+// 2. AIによる自然なレビュー文のリアルタイム生成
+// ==========================================
+let recentAiReviews = [];
+
+async function generateDynamicReview(productName, fallbackReviews) {
+  if (!GEMINI_API_KEY) {
+    return pick(fallbackReviews);
+  }
+
+  const styles = [
+    'テンション高めの若者口調（「！」「最高」「神」などを自然に使用）',
+    '丁寧で落ち着いた購入者口調（「ありがとうございました」「助かりました」など）',
+    '短めでサクッとした一言レビュー（15〜25文字程度）',
+    'リピーター風の感想（「今回も爆速で〜」「いつも通り安心〜」など）',
+    '最初は少し不安だったけどスムーズで安心したというリアルな感想',
+    'コスパの良さや対応の早さを褒める口コミ風の感想',
+  ];
+  const selectedStyle = pick(styles);
+  const avoidText =
+    recentAiReviews.length > 0
+      ? `\n・直近のレビューと表現が被らないようにすること（直近例: ${recentAiReviews.join(' / ')}）`
+      : '';
+
+  const prompt =
+    `あなたはDiscordの販売ショップで「${productName}」を実際に購入した一般ユーザーです。\n` +
+    `以下の条件で、購入者レビューを1つだけ作成してください。\n` +
+    `・口調スタイル: ${selectedStyle}\n` +
+    `・文字数: 15〜45文字程度（1〜2文）\n` +
+    `・商品名（「${productName}」）の特徴に合った自然な感想にすること` +
+    `${avoidText}\n` +
+    `・レビュー本文のみを出力し、カギカッコや前置き・絵文字の羅列は書かないこと`;
+
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 1.05,
+            maxOutputTokens: 120,
+          },
+        }),
+      }
+    );
+
+    if (!res.ok) throw new Error(`Gemini API HTTP ${res.status}`);
+    const json = await res.json();
+    const generated = json?.candidates?.[0]?.content?.parts?.[0]?.text
+      ?.trim()
+      ?.replace(/^[「『"']+|[」』"']+$/g, '')
+      ?.replace(/\r?\n/g, ' ');
+
+    if (generated && generated.length >= 5) {
+      recentAiReviews = [generated, ...recentAiReviews].slice(0, 5);
+      return generated;
+    }
+  } catch (e) {
+    console.error('AIレビュー生成フォールバック:', e.message);
+  }
+
+  return pick(fallbackReviews);
+}
+
+// ==========================================
+// 3. 永続データベース（自販機・仲介進行データ保存）
 // ==========================================
 const store = new Map();
 
@@ -255,7 +323,7 @@ async function loadAllGuildData(client) {
 }
 
 // ==========================================
-// 3. 実績送信ロジック（購入者アイコン＋スクショ対応）
+// 4. 実績送信ロジック（AI文章生成＋アイコン＋スクショ対応）
 // ==========================================
 let recentProducts = [];
 let recentBuyers = [];
@@ -280,7 +348,7 @@ async function sendAchievement(channel, fallbackUser, custom = null) {
     const p = pickWithoutRecent(PRODUCTS, recentProducts, item => item.name);
     recentProducts = [p.name, ...recentProducts].slice(0, 3);
     productName = p.name;
-    reviewText = pick(p.reviews);
+    reviewText = await generateDynamicReview(p.name, p.reviews);
     rating = pick([5, 5, 5, 5, 4]);
 
     buyerUser = fallbackUser;
@@ -333,7 +401,7 @@ async function sendAchievement(channel, fallbackUser, custom = null) {
 }
 
 // ==========================================
-// 4. 「実績を記入（手動）」モーダル（担当者なし）
+// 5. 「実績を記入（手動）」モーダル（担当者なし）
 // ==========================================
 function buildReviewModal(guildId, defaultProductName = '') {
   const modal = new ModalBuilder()
@@ -425,7 +493,7 @@ function clearAllTimers() {
 }
 
 // ==========================================
-// 5. 自販機パネル生成＆対象自販機の全パネル更新
+// 6. 自販機パネル生成＆対象自販機の全パネル更新
 // ==========================================
 function isItemAvailable(item) {
   return item && item.stocks.length > 0;
@@ -502,7 +570,7 @@ async function refreshMachinePanels(guild, machine) {
 }
 
 // ==========================================
-// 6. チケット＆仲介用モーダル・パネル生成ヘルパー
+// 7. チケット＆仲介用モーダル・パネル生成ヘルパー
 // ==========================================
 function buildTicketModal(categoryType, parentCategoryId = 'none') {
   if (categoryType === 'escrow') {
@@ -573,7 +641,7 @@ function buildTicketModal(categoryType, parentCategoryId = 'none') {
 function buildEscrowStatusEmbed(escrow) {
   const stepDescriptions = {
     1: '① 買い手がチケットを作成しました。\n👉 **仲介オーナー（スタッフ）** は下の「🙋 仲介を受け取る」ボタンを押してください。',
-    2: '② オーナーが仲介を受け取りました！\n👉 **売り手** は下の「🔐 メアド・パス＆動画2本をオーナーへ提出」から、**メアド・パスワード・ログアウト動画・ゲーム削除動画** を一括提出してください。\n👉 確認後、**オーナー** が「🎬 提出・動画確認完了」を押してください。',
+    2: '② オーナーが仲介を受け取りました！\n👉 **売り手** は下の「🔐 メアド・パス＆動画2本を提出」から、**メアド・パスワード・ログアウト動画・ゲーム削除動画** を一括提出してください。\n👉 確認後、**オーナー** が「🎬 提出・動画確認完了」を押してください。',
     3: '③ オーナーがアカウント情報＆動画2本を確認しました！\n👉 **買い手** は売り手へお支払い（送金）を行ってください。\n👉 着金確認後、**売り手 または オーナー** が「💴 入金確認完了」を押してください。',
     4: '④ 売り手への入金が確認されました！\n👉 **オーナー** は「📦 買い手へアカウント情報を引き渡す」を押して買い手へアカウント情報を渡してください。',
     5: '⑤ 買い手へのアカウント引き渡しが完了しました！\n👉 **買い手** は「✍️ 実績レビューを記入する」ボタンから感想の投稿をお願いします。',
@@ -667,7 +735,7 @@ function buildEscrowButtons(guildId, channelId, escrow) {
 }
 
 // ==========================================
-// 7. Bot本体＆スラッシュコマンド定義
+// 8. Bot本体＆スラッシュコマンド定義
 // ==========================================
 const client = new Client({
   intents: [
@@ -679,14 +747,14 @@ const client = new Client({
 });
 
 client.once(Events.ClientReady, async c => {
-  console.log(`ログイン: ${c.user.tag}`);
+  console.log(`ログイン: ${c.user.tag} | AIレビュー生成: ${GEMINI_API_KEY ? '有効' : '未設定（定型文モード）'}`);
   await loadAllGuildData(c);
 
   const commands = [
     // --- 実績系 ---
     new SlashCommandBuilder()
       .setName('実績')
-      .setDescription('販売実績を今すぐ1回ランダムに表示します'),
+      .setDescription('販売実績を今すぐ1回表示します（AIレビュー生成対応）'),
     new SlashCommandBuilder()
       .setName('実績自動')
       .setDescription('24時間以内（深夜1時〜朝9時を除く）にランダムで48回自動送信します'),
@@ -802,7 +870,7 @@ client.once(Events.ClientReady, async c => {
 });
 
 // ==========================================
-// 8. インタラクション処理
+// 9. インタラクション処理
 // ==========================================
 client.on(Events.InteractionCreate, async interaction => {
   // ------------------------------------------
@@ -859,7 +927,7 @@ client.on(Events.InteractionCreate, async interaction => {
       }
       const firstMin = Math.round(delays[0] / 60000);
       await interaction.reply({
-        content: `✅ **24時間以内（深夜1時〜朝9時を除く）にランダムで${delays.length}回** の自動送信を開始しました！（1回目は約${firstMin}分後）`,
+        content: `✅ **24時間以内（深夜1時〜朝9時を除く）にランダムで${delays.length}回** の自動送信を開始しました！（1回目は約${firstMin}分後 / AIレビュー生成: ${GEMINI_API_KEY ? 'ON' : 'OFF'}）`,
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -1502,7 +1570,6 @@ client.on(Events.InteractionCreate, async interaction => {
       if (!escrow.sellerId) escrow.sellerId = interaction.user.id;
       await saveGuildData(guild);
 
-      // パネルEmbed更新
       try {
         const panelMsg = await interaction.channel.messages.fetch(escrow.panelMessageId);
         await panelMsg.edit({
@@ -1511,7 +1578,6 @@ client.on(Events.InteractionCreate, async interaction => {
         });
       } catch {}
 
-      // オーナー（担当スタッフ）のDMへ即座に秘密送信（メアド・パス＋動画リンク）
       let dmSent = false;
       if (escrow.ownerId) {
         try {
@@ -2065,7 +2131,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // 5. チケットを閉じる（バグ修正版：確実にログ保存してチャンネル削除）
+    // 5. チケットを閉じる（確実にログ保存してチャンネル削除）
     if (interaction.customId === 'ticket_close_btn') {
       const targetChannel = interaction.channel;
       if (!targetChannel) return;
