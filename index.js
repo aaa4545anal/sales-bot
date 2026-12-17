@@ -641,8 +641,8 @@ function buildTicketModal(categoryType, parentCategoryId = 'none') {
 function buildEscrowStatusEmbed(escrow) {
   const stepDescriptions = {
     1: '① 買い手がチケットを作成しました。\n👉 **仲介オーナー（スタッフ）** は下の「🙋 仲介を受け取る」ボタンを押してください。',
-    2: '② オーナーが仲介を受け取りました！\n👉 **売り手** は下の「🔐 メアド・パス＆動画2本を提出」から、**メアド・パスワード・ログアウト動画・ゲーム削除動画** を一括提出してください。\n👉 確認後、**オーナー** が「🎬 提出・動画確認完了」を押してください。',
-    3: '③ オーナーがアカウント情報＆動画2本を確認しました！\n👉 **買い手** は売り手へお支払い（送金）を行ってください。\n👉 着金確認後、**売り手 または オーナー** が「💴 入金確認完了」を押してください。',
+    2: '② オーナーが仲介を受け取りました！\n👉 **売り手** は下の「🔐 メアド・パス＆動画2本を提出」から、**メアド・パスワード・ログアウト動画・ゲーム削除動画** を提出してください。\n🤖 提出後、Botが内容を自動で確認します。',
+    3: '③ 🤖 Botによるアカウント情報・確認動画の自動確認が完了しました！\n👉 **買い手** は売り手へお支払い（送金）を行ってください。\n👉 着金確認後、**売り手 または オーナー** が「💴 入金確認完了」を押してください。',
     4: '④ 売り手への入金が確認されました！\n👉 **オーナー** は「📦 買い手へアカウント情報を引き渡す」を押して買い手へアカウント情報を渡してください。',
     5: '⑤ 買い手へのアカウント引き渡しが完了しました！\n👉 **買い手** は「✍️ 実績レビューを記入する」ボタンから感想の投稿をお願いします。',
   };
@@ -669,7 +669,7 @@ function buildEscrowStatusEmbed(escrow) {
       { name: '💰 金額・支払方法', value: escrow.priceInfo, inline: true },
       {
         name: '📋 提出状況',
-        value: `メアド・パス: ${escrow.credentialsSubmitted ? '✅ オーナー提出済み（非公開保管中）' : '⬜ 未提出'} / 提出動画: **${videoCount}本**`,
+        value: `メアド・パス: ${escrow.credentialsSubmitted ? '✅ 提出済み（Bot確認対象）' : '⬜ 未提出'} / 提出動画: **${videoCount}本**`,
         inline: false,
       }
     )
@@ -994,7 +994,7 @@ client.on(Events.InteractionCreate, async interaction => {
             '**【取引の流れ】**\n' +
             '① 買い手がチケットを作成 → ② オーナーが受付\n' +
             '③ 売り手がオーナーへメアド・パス・ログアウト動画・削除動画を提出\n' +
-            '④ 買い手から売り手へ送金 → ⑤ オーナーから買い手へアカウント引き渡し',
+            '④ Botが内容を確認 → ⑤ 買い手から売り手へ送金 → ⑥ オーナーから引き渡し',
           color: 0xE67E22,
           btnLabel: '🤝 仲介チケットを作成（買い手用）',
           btnStyle: ButtonStyle.Primary,
@@ -1578,6 +1578,7 @@ client.on(Events.InteractionCreate, async interaction => {
         });
       } catch {}
 
+      // オーナー（あなた）のDMへコピーしやすい形式で送信＋確認完了ボタン
       let dmSent = false;
       if (escrow.ownerId) {
         try {
@@ -1590,31 +1591,46 @@ client.on(Events.InteractionCreate, async interaction => {
           const secretEmbed = new EmbedBuilder()
             .setColor(0xE67E22)
             .setTitle(`🔐 仲介アカウント情報＆動画提出（#${interaction.channel.name}）`)
-            .setDescription('売り手からアカウント情報と確認動画が提出されました。内容を確認後、チケット内の「🎬 提出・動画確認完了」を押してください。')
+            .setDescription('内容を確認できたら、下の **「✅ 確認完了にする」** ボタンを押してください。\n（チケット側には「Botの自動確認が完了しました」と表示されます）')
             .addFields(
               { name: '売り手', value: `<@${interaction.user.id}>`, inline: true },
               { name: '買い手', value: `<@${escrow.buyerId}>`, inline: true },
-              { name: 'メールアドレス / ID', value: `\`\`\`${email}\`\`\``, inline: false },
-              { name: 'パスワード', value: `\`\`\`${password}\`\`\``, inline: false },
               { name: '提出された動画（ログアウト・削除動画）', value: videoText, inline: false },
               { name: '引き継ぎ補足', value: note || 'なし', inline: false }
             );
-          await ownerUser.send({ embeds: [secretEmbed] });
+
+          const confirmRow = new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+              .setCustomId(`escrow_dm_verify:${guild.id}:${chId}`)
+              .setLabel('✅ 確認完了にする（チケットへ反映）')
+              .setStyle(ButtonStyle.Success)
+          );
+
+          await ownerUser.send({ embeds: [secretEmbed], components: [confirmRow] });
+          // スマホで1タップ（長押し）コピーできるようメアドとパスを個別メッセージで送信
+          await ownerUser.send(email);
+          await ownerUser.send(password);
           dmSent = true;
         } catch {}
       }
 
-      const ownerPing = escrow.ownerId ? `<@${escrow.ownerId}>` : 'オーナー';
+      // グループチャット（チケット）には「Botが自動で確認している」風に表示
       await interaction.channel.send({
-        content:
-          `🔐 <@${interaction.user.id}>（売り手）が **メールアドレス・パスワード・確認動画（${escrow.videoUrls.length}本）** をオーナーへ提出完了しました！\n` +
-          `👉 ${ownerPing} は提出内容・動画を確認のうえ、上の **「🎬 提出・動画確認完了」** ボタンを押してください。`,
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0x3498DB)
+            .setTitle('🤖 Bot自動確認中...')
+            .setDescription(
+              `<@${interaction.user.id}> さんから提出されたアカウント情報・確認動画（${escrow.videoUrls.length}本）を **Botが自動で確認しています**。\n` +
+              `確認が完了するまで、そのまま少々お待ちください。`
+            ),
+        ],
       });
 
       await interaction.reply({
         content: dmSent
-          ? `✅ メアド・パスワード・動画（${escrow.videoUrls.length}本）をオーナーのDMへ安全に送信しました！（買い手にはまだ公開されません）`
-          : `✅ メアド・パスワード・動画（${escrow.videoUrls.length}本）をBotに安全に保管しました！（オーナーが引き渡しボタンを押すまで買い手には公開されません）`,
+          ? `✅ アカウント情報・動画（${escrow.videoUrls.length}本）を受け取りました！現在Botが自動確認を行っています。`
+          : `✅ アカウント情報・動画（${escrow.videoUrls.length}本）を受け取りました！（現在確認中）`,
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -1777,6 +1793,72 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
+    // DMからオーナーが押す「確認完了にする」ボタン（チケット側はBot自動確認完了と表示）
+    if (interaction.customId.startsWith('escrow_dm_verify:')) {
+      const [, targetGuildId, chId] = interaction.customId.split(':');
+      const targetGuild = client.guilds.cache.get(targetGuildId);
+      if (!targetGuild) {
+        await interaction.reply({ content: '❌ 対象サーバーが見つかりませんでした。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      const gData = getGuildData(targetGuild.id);
+      const escrow = gData.escrows[chId];
+      if (!escrow) {
+        await interaction.reply({ content: '❌ 仲介データが見つかりませんでした（すでにクローズ済み可能性があります）。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      if (escrow.step >= 3) {
+        await interaction.reply({ content: 'ℹ️ すでに確認完了になっています。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      escrow.step = 3;
+      await saveGuildData(targetGuild);
+
+      try {
+        const ch = await targetGuild.channels.fetch(chId);
+        try {
+          const panelMsg = await ch.messages.fetch(escrow.panelMessageId);
+          await panelMsg.edit({
+            embeds: [buildEscrowStatusEmbed(escrow)],
+            components: buildEscrowButtons(targetGuild.id, chId, escrow),
+          });
+        } catch {}
+
+        await ch.send({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(0x2ECC71)
+              .setTitle('✅ Bot自動確認完了')
+              .setDescription(
+                `アカウント情報・ログアウト動画・ゲーム削除動画の確認が完了しました！\n\n` +
+                `👉 <@${escrow.buyerId}>（買い手）は **売り手へお支払い（${escrow.priceInfo}）** を行ってください。\n` +
+                `着金が確認できたら、売り手またはオーナーが **「💴 売り手への入金確認完了」** を押してください。`
+              ),
+          ],
+        });
+      } catch (e) {
+        console.error('チケット確認完了通知エラー:', e);
+        await interaction.reply({ content: '❌ チケットチャンネルへの送信に失敗しました。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      await interaction.update({
+        components: [
+          new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+              .setCustomId(`escrow_dm_verified_done:${chId}`)
+              .setLabel('✅ 確認完了としてチケットへ反映済み')
+              .setStyle(ButtonStyle.Secondary)
+              .setDisabled(true)
+          ),
+        ],
+      });
+      return;
+    }
+
     const guild = interaction.guild;
     if (!guild) return;
     const data = getGuildData(guild.id);
@@ -1810,7 +1892,7 @@ client.on(Events.InteractionCreate, async interaction => {
       await interaction.channel.send({
         content:
           `👑 <@${interaction.user.id}> が仲介を受け取りました！\n` +
-          `${sellerTarget} は上の **「🔐 メアド・パス＆動画2本を提出」** ボタンから、**メアド・パスワード・ログアウト動画・ゲーム削除動画** をオーナーへ送信してください。`,
+          `${sellerTarget} は上の **「🔐 メアド・パス＆動画2本を提出」** ボタンから、**メアド・パスワード・ログアウト動画・ゲーム削除動画** を提出してください。`,
       });
       return;
     }
@@ -1881,7 +1963,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
-    // STEP 2 -> 3：オーナーが提出情報＆動画2本を確認完了
+    // STEP 2 -> 3：オーナーがチケット内のボタンからも確認完了を押せる
     if (interaction.customId.startsWith('escrow_verify_media:')) {
       if (!isStaff) {
         await interaction.reply({ content: '❌ このボタンはオーナー（スタッフ）のみ実行できます。', flags: MessageFlags.Ephemeral });
@@ -1908,10 +1990,16 @@ client.on(Events.InteractionCreate, async interaction => {
       });
 
       await interaction.channel.send({
-        content:
-          `✅ オーナー（<@${interaction.user.id}>）が **アカウント情報・ログアウト動画・ゲーム削除動画** の確認を完了しました！\n` +
-          `👉 <@${escrow.buyerId}>（買い手）は **売り手へお支払い（${escrow.priceInfo}）** を行ってください。\n` +
-          `着金が完了したら、売り手またはオーナーが **「💴 売り手への入金確認完了」** を押してください。`,
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0x2ECC71)
+            .setTitle('✅ Bot自動確認完了')
+            .setDescription(
+              `アカウント情報・ログアウト動画・ゲーム削除動画の確認が完了しました！\n\n` +
+              `👉 <@${escrow.buyerId}>（買い手）は **売り手へお支払い（${escrow.priceInfo}）** を行ってください。\n` +
+              `着金が確認できたら、売り手またはオーナーが **「💴 売り手への入金確認完了」** を押してください。`
+            ),
+        ],
       });
       return;
     }
