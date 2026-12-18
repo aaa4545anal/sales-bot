@@ -234,8 +234,8 @@ function getGuildData(guildId) {
         dbChannelId: null,
       },
       counts: {
-        manual: 0,
-        vending: 0,
+        manual: 6000,
+        vending: 6000,
       },
       machines: {},
       escrows: {},
@@ -244,9 +244,9 @@ function getGuildData(guildId) {
   const data = store.get(guildId);
   if (!data.machines) data.machines = {};
   if (!data.escrows) data.escrows = {};
-  if (!data.counts) data.counts = { manual: 0, vending: 0 };
-  if (data.counts.manual === undefined) data.counts.manual = 0;
-  if (data.counts.vending === undefined) data.counts.vending = 0;
+  if (!data.counts) data.counts = { manual: 6000, vending: 6000 };
+  if (data.counts.manual === undefined) data.counts.manual = 6000;
+  if (data.counts.vending === undefined) data.counts.vending = 6000;
   if (data.config.achievementChannelId === undefined) {
     data.config.achievementChannelId = null;
   }
@@ -336,8 +336,8 @@ async function loadAllGuildData(client) {
 // ==========================================
 // 3b. 実績チャンネル名カウンター（レート制限対策付き）
 // ==========================================
-const renameQueue = new Map(); // channelId -> { channel, targetName, timer, lastEdit }
-const RENAME_COOLDOWN_MS = 5 * 60 * 1000; // 5分に1回まで安全に更新
+const renameQueue = new Map();
+const RENAME_COOLDOWN_MS = 5 * 60 * 1000;
 
 function formatCounterChannelName(currentName, count) {
   const base = currentName.replace(/-\d+$/, '');
@@ -366,7 +366,7 @@ async function bumpAchievementCounter(guild, channel, kind = 'manual') {
   if (!guild || !channel) return;
   const data = getGuildData(guild.id);
   const key = kind === 'vending' ? 'vending' : 'manual';
-  data.counts[key] = (data.counts[key] || 0) + 1;
+  data.counts[key] = (data.counts[key] ?? 6000) + 1;
   const nextCount = data.counts[key];
   await saveGuildData(guild);
 
