@@ -232,6 +232,12 @@ function getGuildData(guildId) {
         buyerRoleId: null,
         verifyRoleId: null,
         dbChannelId: null,
+        faq: { payment: 'PayPay等のスタッフ確認制です。', delivery: '支払い確認後、DMまたはチケットで納品します。', refund: '返金条件は商品ごとの設定をご確認ください。', expiry: '利用期限は商品情報に記載します。', contact: 'チケットパネルからお問い合わせください。' },
+        termsText: '購入前に利用規約と返金条件を確認し、同意してください。',
+        vipRoleId: null,
+        vipThreshold: 10,
+        vipDiscountRate: 0,
+        referralReward: 0,
       },
       counts: {
         manual: 6000,
@@ -241,6 +247,10 @@ function getGuildData(guildId) {
       escrows: {},
       orders: {},
       orderSeq: 0,
+      coupons: {},
+      users: {},
+      blacklist: {},
+      backupHistory: [],
     });
   }
   const data = store.get(guildId);
@@ -248,6 +258,15 @@ function getGuildData(guildId) {
   if (!data.escrows) data.escrows = {};
   if (!data.orders) data.orders = {};
   if (!Number.isInteger(data.orderSeq)) data.orderSeq = Object.keys(data.orders).length;
+  if (!data.coupons) data.coupons = {};
+  if (!data.users) data.users = {};
+  if (!data.blacklist) data.blacklist = {};
+  if (!Array.isArray(data.backupHistory)) data.backupHistory = [];
+  if (!data.config.faq) data.config.faq = { payment: 'PayPay等のスタッフ確認制です。', delivery: '支払い確認後、DMまたはチケットで納品します。', refund: '返金条件は商品ごとの設定をご確認ください。', expiry: '利用期限は商品情報に記載します。', contact: 'チケットパネルからお問い合わせください。' };
+  if (!data.config.termsText) data.config.termsText = '購入前に利用規約と返金条件を確認し、同意してください。';
+  if (data.config.vipThreshold === undefined) data.config.vipThreshold = 10;
+  if (data.config.vipDiscountRate === undefined) data.config.vipDiscountRate = 0;
+  if (data.config.referralReward === undefined) data.config.referralReward = 0;
   if (!data.counts) data.counts = { manual: 6000, vending: 6000 };
   if (data.counts.manual === undefined) data.counts.manual = 6000;
   if (data.counts.vending === undefined) data.counts.vending = 6000;
@@ -335,6 +354,8 @@ function scheduleOrderExpiry(guild, order) {
 
 function buildOrderStaffButtons(order) {
   const rows = [];
+  if (!order.responseStartedAt && ![ORDER_STATES.DELIVERED, ORDER_STATES.CANCELLED, ORDER_STATES.REFUNDED].includes(order.state)) rows.push(new ButtonBuilder().setCustomId(`order_start:${order.id}`).setLabel('🙋 対応を開始').setStyle(ButtonStyle.Secondary));
+  if (order.responseStartedAt && !order.responseCompletedAt) rows.push(new ButtonBuilder().setCustomId(`order_complete:${order.id}`).setLabel('✅ 対応完了').setStyle(ButtonStyle.Secondary));
   if (order.state === ORDER_STATES.WAITING_PAYMENT) {
     rows.push(new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払い確認').setStyle(ButtonStyle.Success));
   }
@@ -361,6 +382,58 @@ function buildOrderEmbed(order) {
       { name: '購入日時', value: `<t:${Math.floor(new Date(order.createdAt).getTime() / 1000)}:f>`, inline: true },
       { name: '担当スタッフ', value: order.handledBy ? `<@${order.handledBy}>` : '未対応', inline: true },
     );
+}
+
+function getUserData(data, userId) {
+  if (!data.users[userId]) data.users[userId] = { purchases: 0, referralCode: `REF-${userId.slice(-6)}`, referredBy: null, referrals: [], couponUses: {}, termsAcceptedAt: null };
+  const user = data.users[userId];
+  if (!user.couponUses) user.couponUses = {};
+  if (!user.referrals) user.referrals = [];
+  return user;
+}
+
+function isBlacklisted(data, userId) { return Boolean(data.blacklist[userId]); }
+function productInfo(item) {
+  return [
+    item.description ? `説明: ${item.description}` : '',
+    item.usage ? `利用方法: ${item.usage}` : '',
+    item.expiry ? `利用期限: ${item.expiry}` : '',
+    item.notice ? `注意事項: ${item.notice}` : '',
+    item.refundCondition ? `返金条件: ${item.refundCondition}` : '',
+  ].filter(Boolean).join('\n');
+}
+function applyCoupon(data, userId, code, amount) {
+  if (!code) return { amount, coupon: null };
+  const coupon = data.coupons[String(code).toUpperCase()];
+  const user = getUserData(data, userId);
+  if (!coupon || !coupon.enabled || (coupon.expiresAt && Date.now() > new Date(coupon.expiresAt).getTime()) || coupon.usedCount >= coupon.maxUses || (user.couponUses[code] || 0) >= coupon.perUserLimit) return { amount, coupon: null };
+  const discount = coupon.type === 'rate' ? Math.floor(amount * coupon.value / 100) : Math.min(amount, coupon.value);
+  return { amount: Math.max(0, amount - discount), coupon };
+}
+function buildFaqEmbed(data) {
+  return new EmbedBuilder().setColor(0x5865F2).setTitle('❓ FAQ').addFields(
+    { name: '支払い方法', value: data.config.faq.payment || '未設定' },
+    { name: '納品方法', value: data.config.faq.delivery || '未設定' },
+    { name: '返金について', value: data.config.faq.refund || '未設定' },
+    { name: '利用期限', value: data.config.faq.expiry || '未設定' },
+    { name: '問い合わせ方法', value: data.config.faq.contact || '未設定' },
+  );
+}
+function dashboardEmbed(guild, data) {
+  const today = new Date().toDateString();
+  const orders = Object.values(data.orders);
+  const todayOrders = orders.filter(o => new Date(o.createdAt).toDateString() === today);
+  const sales = todayOrders.filter(o => [ORDER_STATES.PAID, ORDER_STATES.DELIVERED].includes(o.state)).reduce((n,o)=>n+Number(o.amount),0);
+  const out = Object.values(data.machines).flatMap(m => Object.values(m.items || {}).filter(i => !i.infinite && (!i.stocks || i.stocks.length === 0)).map(i=>i.name));
+  return new EmbedBuilder().setColor(0x3498DB).setTitle('📊 管理者ダッシュボード').addFields(
+    { name: '本日の売上', value: `${sales.toLocaleString('ja-JP')}円`, inline: true },
+    { name: '未対応チケット/注文', value: String(orders.filter(o => !o.handledBy && ![ORDER_STATES.DELIVERED, ORDER_STATES.CANCELLED, ORDER_STATES.REFUNDED].includes(o.state)).length), inline: true },
+    { name: '支払い待ち', value: String(orders.filter(o=>o.state===ORDER_STATES.WAITING_PAYMENT).length), inline: true },
+    { name: '納品待ち', value: String(orders.filter(o=>o.state===ORDER_STATES.PAID).length), inline: true },
+    { name: '在庫切れ商品', value: out.join('、') || 'なし', inline: false },
+    { name: '手動実績数', value: String(data.counts.manual ?? 6000), inline: true },
+    { name: '自販機実績数', value: String(data.counts.vending ?? 6000), inline: true },
+  ).setFooter({ text: `${guild.name} | 更新: ${new Date().toLocaleString('ja-JP')}` });
 }
 
 async function saveGuildData(guild) {
@@ -399,8 +472,13 @@ async function saveGuildData(guild) {
     } else {
       await dbChannel.send({ content: `最終更新: <t:${Math.floor(Date.now() / 1000)}:R>`, files: [file] });
     }
+    if (!data._lastBackupArchiveAt || Date.now() - data._lastBackupArchiveAt > 60 * 60 * 1000) {
+      const archive = await dbChannel.send({ content: `📦 過去バックアップ（${new Date().toISOString()}）`, files: [new AttachmentBuilder(buf, { name: `db-${Date.now()}.json` })] });
+      data._lastBackupArchiveAt = Date.now(); data.backupHistory = [...(data.backupHistory || []), archive.id].slice(-10);
+    }
   } catch (e) {
     console.error('DB保存エラー:', e);
+    try { await sendLog(guild, `⚠️ データベース保存に失敗しました: ${e.message}`); } catch {}
   }
 }
 
@@ -675,7 +753,7 @@ function buildVendingPayload(guild, machine) {
             const maxBuy = item.maxBuy || 1;
             return (
               `**${item.name}**\n` +
-              `\`\`\`\n価格: ${priceLabel} | 在庫: ${stockLabel}\nオプション数: 0個  最大購入: ${maxBuy}個\n\`\`\``
+              `\`\`\`\n価格: ${priceLabel} | 在庫: ${stockLabel}\nオプション数: 0個  最大購入: ${maxBuy}個\n${productInfo(item)}\n\`\`\``
             );
           })
           .join('\n');
@@ -1038,6 +1116,25 @@ for (const guild of c.guilds.cache.values()) {
       .setName('お知らせ')
       .setDescription('きれいな埋め込みメッセージ（ルール・料金表など）を作成します')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+    new SlashCommandBuilder().setName('FAQ').setDescription('FAQを表示します'),
+    new SlashCommandBuilder().setName('FAQ設定').setDescription('FAQを編集します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o=>o.setName('支払い').setDescription('支払い方法').setRequired(false)).addStringOption(o=>o.setName('納品').setDescription('納品方法').setRequired(false)).addStringOption(o=>o.setName('返金').setDescription('返金条件').setRequired(false)).addStringOption(o=>o.setName('期限').setDescription('利用期限').setRequired(false)).addStringOption(o=>o.setName('問い合わせ').setDescription('問い合わせ方法').setRequired(false)),
+    new SlashCommandBuilder().setName('管理ダッシュボード').setDescription('管理者ダッシュボードを表示します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+    new SlashCommandBuilder().setName('商品情報設定').setDescription('商品説明などを設定します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o=>o.setName('自販機').setDescription('自販機ID').setRequired(true)).addStringOption(o=>o.setName('商品id').setDescription('商品ID').setRequired(true)).addStringOption(o=>o.setName('説明').setDescription('商品説明').setRequired(false)).addStringOption(o=>o.setName('利用方法').setDescription('利用方法').setRequired(false)).addStringOption(o=>o.setName('利用期限').setDescription('利用期限').setRequired(false)).addStringOption(o=>o.setName('注意事項').setDescription('注意事項').setRequired(false)).addStringOption(o=>o.setName('返金条件').setDescription('返金条件').setRequired(false)),
+    new SlashCommandBuilder().setName('クーポン作成').setDescription('クーポンを作成します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addStringOption(o=>o.setName('コード').setDescription('クーポンコード').setRequired(true)).addStringOption(o=>o.setName('種類').setDescription('rate=割引率 / amount=割引額').setRequired(true)).addIntegerOption(o=>o.setName('値').setDescription('率または金額').setRequired(true)).addIntegerOption(o=>o.setName('回数').setDescription('全体使用回数').setRequired(true)).addIntegerOption(o=>o.setName('ユーザー回数').setDescription('ユーザーごとの回数').setRequired(true)).addStringOption(o=>o.setName('期限').setDescription('YYYY-MM-DD').setRequired(false)),
+    new SlashCommandBuilder().setName('クーポン停止').setDescription('クーポンを停止します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addStringOption(o=>o.setName('コード').setRequired(true).setDescription('コード')),
+    new SlashCommandBuilder().setName('クーポン確認').setDescription('クーポン一覧を確認します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+    new SlashCommandBuilder().setName('VIP設定').setDescription('VIPロールと購入回数特典を設定します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addRoleOption(o=>o.setName('ロール').setRequired(true).setDescription('VIPロール')).addIntegerOption(o=>o.setName('回数').setRequired(true).setDescription('到達回数')).addIntegerOption(o=>o.setName('割引率').setRequired(false).setDescription('VIP割引率')),
+    new SlashCommandBuilder().setName('紹介コード').setDescription('自分の紹介コードを表示します'),
+    new SlashCommandBuilder().setName('紹介登録').setDescription('紹介コードを登録します').addStringOption(o=>o.setName('コード').setRequired(true).setDescription('紹介者のコード')),
+    new SlashCommandBuilder().setName('紹介設定').setDescription('紹介特典を設定します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addIntegerOption(o=>o.setName('特典').setRequired(true).setDescription('紹介成立時の特典ポイント等')),
+    new SlashCommandBuilder().setName('規約設定').setDescription('購入前に表示する規約を設定します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addStringOption(o=>o.setName('本文').setRequired(true).setDescription('規約・返金条件')),
+    new SlashCommandBuilder().setName('ブラックリスト追加').setDescription('購入等を制限します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addUserOption(o=>o.setName('ユーザー').setRequired(true).setDescription('対象')).addStringOption(o=>o.setName('理由').setRequired(true).setDescription('理由')),
+    new SlashCommandBuilder().setName('ブラックリスト解除').setDescription('ブラックリストを解除します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addUserOption(o=>o.setName('ユーザー').setRequired(true).setDescription('対象')),
+    new SlashCommandBuilder().setName('ブラックリスト確認').setDescription('ブラックリストを確認します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+    new SlashCommandBuilder().setName('規約同意').setDescription('購入前の規約に同意します'),
+    new SlashCommandBuilder().setName('クーポン適用').setDescription('注文にクーポンを適用します').addStringOption(o=>o.setName('注文番号').setRequired(true).setDescription('注文番号')).addStringOption(o=>o.setName('コード').setRequired(true).setDescription('クーポンコード')),
     new SlashCommandBuilder()
       .setName('注文履歴')
       .setDescription('自分の注文履歴を確認します（管理者は全注文を確認できます）')
@@ -1046,7 +1143,7 @@ for (const guild of c.guilds.cache.values()) {
       .setName('売上')
       .setDescription('管理者向けの売上集計を表示します')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
-      .addStringOption(o => o.setName('期間').setDescription('集計期間').setRequired(true).addChoices({name:'今日',value:'today'},{name:'今月',value:'month'},{name:'商品別',value:'product'})),
+      .addStringOption(o => o.setName('期間').setDescription('集計期間').setRequired(true).addChoices({name:'今日',value:'today'},{name:'今月',value:'month'},{name:'商品別',value:'product'},{name:'CSV',value:'csv'})),
   ];
 
   try {
@@ -1146,9 +1243,29 @@ client.on(Events.InteractionCreate, async interaction => {
       const orders = Object.values(data.orders).filter(o => [ORDER_STATES.PAID, ORDER_STATES.DELIVERED].includes(o.state));
       const filtered = orders.filter(o => { const d=new Date(o.createdAt); return period==='today' ? d.toDateString()===now.toDateString() : period==='month' ? d.getFullYear()===now.getFullYear() && d.getMonth()===now.getMonth() : true; });
       const byProduct = new Map(); filtered.forEach(o => byProduct.set(o.productName, (byProduct.get(o.productName)||0)+Number(o.amount)));
-      await interaction.reply({ embeds: [new EmbedBuilder().setColor(0x2ECC71).setTitle(`📊 売上集計（${period}）`).addFields({name:'注文数',value:String(filtered.length),inline:true},{name:'売上合計',value:`${filtered.reduce((s,o)=>s+Number(o.amount),0).toLocaleString('ja-JP')}円`,inline:true},{name:'商品別売上',value:[...byProduct].map(([k,v])=>`${k}: ${v.toLocaleString('ja-JP')}円`).join('\n')||'なし'})], flags: MessageFlags.Ephemeral });
+      if (period === 'csv') { const csv=['注文番号,購入者,商品,金額,状態,購入日時',...Object.values(data.orders).map(o=>[o.id,o.buyerId,`"${String(o.productName).replaceAll('\"','\"\"')}"`,o.amount,o.state,o.createdAt].join(','))].join('\n'); await interaction.reply({content:'📄 売上CSVを出力しました。',files:[new AttachmentBuilder(Buffer.from('\ufeff'+csv,'utf8'),{name:`sales-${Date.now()}.csv`})],flags:MessageFlags.Ephemeral}); return; }
+      await interaction.reply({ embeds: [new EmbedBuilder().setColor(0x2ECC71).setTitle(`📊 売上集計（${period}）`).addFields({name:'注文数',value:String(filtered.length),inline:true},{name:'売上合計',value:`${filtered.reduce((s,o)=>s+Number(o.amount),0).toLocaleString('ja-JP')}円`,inline:true},{name:'商品別売上',value:[...byProduct].map(([k,v])=>`${k}: ${v.toLocaleString('ja-JP')}円`).join('\n')||'なし'},{name:'キャンセル数',value:String(Object.values(data.orders).filter(o=>o.state===ORDER_STATES.CANCELLED).length),inline:true},{name:'返金数',value:String(Object.values(data.orders).filter(o=>o.state===ORDER_STATES.REFUNDED).length),inline:true},{name:'納品済み件数',value:String(filtered.filter(o=>o.state===ORDER_STATES.DELIVERED).length),inline:true})], flags: MessageFlags.Ephemeral });
       return;
     }
+
+    if (cmd === 'FAQ') { await interaction.reply({ embeds: [buildFaqEmbed(data)], flags: MessageFlags.Ephemeral }); return; }
+    if (cmd === 'FAQ設定') { if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) { await interaction.reply({content:'❌ 管理者専用です。',flags:MessageFlags.Ephemeral}); return; } const f=data.config.faq; f.payment=interaction.options.getString('支払い')||f.payment; f.delivery=interaction.options.getString('納品')||f.delivery; f.refund=interaction.options.getString('返金')||f.refund; f.expiry=interaction.options.getString('期限')||f.expiry; f.contact=interaction.options.getString('問い合わせ')||f.contact; await saveGuildData(guild); await interaction.reply({content:'✅ FAQを保存しました。',flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === '管理ダッシュボード') { await interaction.reply({embeds:[dashboardEmbed(guild,data)],components:[new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('dashboard_refresh').setLabel('🔄 更新').setStyle(ButtonStyle.Primary))],flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === '商品情報設定') { const machine=data.machines[interaction.options.getString('自販機')]; const item=machine?.items?.[interaction.options.getString('商品id')]; if(!item){await interaction.reply({content:'❌ 自販機または商品IDが見つかりません。',flags:MessageFlags.Ephemeral});return;} item.description=interaction.options.getString('説明')||item.description||''; item.usage=interaction.options.getString('利用方法')||item.usage||''; item.expiry=interaction.options.getString('利用期限')||item.expiry||''; item.notice=interaction.options.getString('注意事項')||item.notice||''; item.refundCondition=interaction.options.getString('返金条件')||item.refundCondition||''; await saveGuildData(guild); await refreshMachinePanels(guild,machine); await interaction.reply({content:`✅ ${item.name} の商品情報を保存しました。`,flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === 'クーポン作成') { const code=interaction.options.getString('コード').trim().toUpperCase(); data.coupons[code]={code,type:interaction.options.getString('種類')==='rate'?'rate':'amount',value:Math.max(0,interaction.options.getInteger('値')),maxUses:Math.max(1,interaction.options.getInteger('回数')),perUserLimit:Math.max(1,interaction.options.getInteger('ユーザー回数')),expiresAt:interaction.options.getString('期限')?new Date(interaction.options.getString('期限')).toISOString():null,usedCount:0,enabled:true,createdBy:interaction.user.id}; await saveGuildData(guild); await interaction.reply({content:`✅ クーポン **${code}** を作成しました。`,flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === 'クーポン停止') { const code=interaction.options.getString('コード').toUpperCase(); if(!data.coupons[code]){await interaction.reply({content:'❌ クーポンがありません。',flags:MessageFlags.Ephemeral});return;} data.coupons[code].enabled=false; await saveGuildData(guild); await interaction.reply({content:`✅ ${code} を停止しました。`,flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === 'クーポン確認') { const text=Object.values(data.coupons).map(c=>`${c.code}: ${c.enabled?'有効':'停止'} / ${c.type==='rate'?c.value+'%':c.value+'円'} / ${c.usedCount}/${c.maxUses}`).join('\n')||'なし'; await interaction.reply({content:text,flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === 'VIP設定') { data.config.vipRoleId=interaction.options.getRole('ロール').id; data.config.vipThreshold=interaction.options.getInteger('回数'); data.config.vipDiscountRate=interaction.options.getInteger('割引率')||0; await saveGuildData(guild); await interaction.reply({content:'✅ VIP設定を保存しました。',flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === '紹介コード') { const u=getUserData(data,interaction.user.id); await saveGuildData(guild); await interaction.reply({content:`あなたの紹介コード: **${u.referralCode}**\n紹介成立数: ${u.referrals.length}`,flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === '紹介登録') { const code=interaction.options.getString('コード').toUpperCase(); const me=getUserData(data,interaction.user.id); const ref=Object.values(data.users).find(u=>u.referralCode===code); if(!ref||ref.referralCode===me.referralCode||me.referredBy){await interaction.reply({content:'❌ 無効、または登録済みの紹介コードです。',flags:MessageFlags.Ephemeral});return;} me.referredBy=ref.referralCode; ref.referrals.push(interaction.user.id); await saveGuildData(guild); await interaction.reply({content:'✅ 紹介コードを登録しました。',flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === '紹介設定') { data.config.referralReward=interaction.options.getInteger('特典'); await saveGuildData(guild); await interaction.reply({content:'✅ 紹介特典の設定を保存しました。',flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === '規約設定') { data.config.termsText=interaction.options.getString('本文'); await saveGuildData(guild); await interaction.reply({content:'✅ 規約を保存しました。',flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === 'ブラックリスト追加') { const u=interaction.options.getUser('ユーザー'); data.blacklist[u.id]={userId:u.id,reason:interaction.options.getString('理由'),addedBy:interaction.user.id,addedAt:new Date().toISOString()}; await saveGuildData(guild); await sendLog(guild,`🚫 ブラックリスト追加: <@${u.id}> / ${data.blacklist[u.id].reason}`); await interaction.reply({content:`✅ <@${u.id}> を制限しました。`,flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === 'ブラックリスト解除') { const u=interaction.options.getUser('ユーザー'); delete data.blacklist[u.id]; await saveGuildData(guild); await interaction.reply({content:`✅ <@${u.id}> の制限を解除しました。`,flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === 'ブラックリスト確認') { const text=Object.values(data.blacklist).map(b=>`<@${b.userId}>: ${b.reason} / <t:${Math.floor(new Date(b.addedAt).getTime()/1000)}:f>`).join('\n')||'なし'; await interaction.reply({content:text,flags:MessageFlags.Ephemeral}); return; }
+
+    if (cmd === '規約同意') { const u=getUserData(data,interaction.user.id); u.termsAcceptedAt=new Date().toISOString(); await saveGuildData(guild); await interaction.reply({content:`✅ 規約への同意を記録しました。\n${data.config.termsText}`,flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === 'クーポン適用') { const order=data.orders[interaction.options.getString('注文番号')]; if(!order||order.buyerId!==interaction.user.id||order.state!==ORDER_STATES.WAITING_PAYMENT){await interaction.reply({content:'❌ 対象注文が見つからないか、適用できない状態です。',flags:MessageFlags.Ephemeral});return;} const code=interaction.options.getString('コード').toUpperCase(), c=data.coupons[code], u=getUserData(data,interaction.user.id); if(!c||!c.enabled||(c.expiresAt&&Date.now()>new Date(c.expiresAt).getTime())||c.usedCount>=c.maxUses||(u.couponUses[code]||0)>=c.perUserLimit){await interaction.reply({content:'❌ 使用できないクーポンです。',flags:MessageFlags.Ephemeral});return;} const discount=c.type==='rate'?Math.floor(order.amount*c.value/100):Math.min(order.amount,c.value); order.discount=discount; order.couponCode=code; order.amount=Math.max(0,order.amount-discount); c.usedCount++; u.couponUses[code]=(u.couponUses[code]||0)+1; await saveGuildData(guild); await interaction.reply({content:`✅ ${code} を適用しました。割引: ${discount.toLocaleString('ja-JP')}円 / 支払額: ${order.amount.toLocaleString('ja-JP')}円`,flags:MessageFlags.Ephemeral}); return; }
 
     if (cmd === '初期設定') {
       const staff = interaction.options.getRole('スタッフロール');
@@ -1511,6 +1628,7 @@ client.on(Events.InteractionCreate, async interaction => {
     const data = getGuildData(guild.id);
 
     if (interaction.customId.startsWith('ticket_create_select_')) {
+      if (isBlacklisted(data, interaction.user.id)) { await interaction.reply({content:'❌ 現在チケットを作成できません。',flags:MessageFlags.Ephemeral}); return; }
       const catId = interaction.customId.replace('ticket_create_select_', '');
       const categoryType = interaction.values[0];
       await interaction.showModal(buildTicketModal(categoryType, catId));
@@ -1520,6 +1638,7 @@ client.on(Events.InteractionCreate, async interaction => {
     if (interaction.customId.startsWith('vending_select:')) {
       const machineId = interaction.customId.split(':')[1];
       const machine = data.machines[machineId];
+      if (isBlacklisted(data, interaction.user.id)) { await interaction.reply({ content: '❌ 現在購入機能を利用できません。', flags: MessageFlags.Ephemeral }); return; }
       const itemId = interaction.values[0];
       const item = machine?.items?.[itemId];
 
@@ -1529,14 +1648,19 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
+      const buyerData = getUserData(data, interaction.user.id);
+      if (!buyerData.termsAcceptedAt) { await interaction.reply({content:`❌ 購入前に \`/規約同意\` を実行してください。\n\n${data.config.termsText}`,flags:MessageFlags.Ephemeral}); return; }
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
       const reservedContent = item.infinite ? item.stocks[0] : item.stocks.shift();
+      const vipRate = data.config.vipRoleId && buyerData.purchases >= (data.config.vipThreshold || 10) ? Number(data.config.vipDiscountRate || 0) : 0;
+      const vipDiscount = Math.floor(item.price * Math.min(100, Math.max(0, vipRate)) / 100);
       const orderId = nextOrderNumber(data);
       const order = {
-        id: orderId, buyerId: interaction.user.id, productName: item.name, amount: item.price,
+        id: orderId, buyerId: interaction.user.id, productName: item.name, amount: item.price - vipDiscount,
         machineId, itemId, infinite: Boolean(item.infinite), reservedContent,
         state: ORDER_STATES.WAITING_PAYMENT, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        termsAcceptedAt: getUserData(data, interaction.user.id).termsAcceptedAt || null, discount: vipDiscount, couponCode: null, responseStartedAt: null, responseCompletedAt: null,
         reservationExpiresAt: new Date(Date.now() + RESERVATION_TIMEOUT_MS).toISOString(), stockReturned: false,
       };
       data.orders[orderId] = order;
@@ -1577,6 +1701,7 @@ client.on(Events.InteractionCreate, async interaction => {
           { name: 'お支払い金額', value: `**${item.price.toLocaleString('ja-JP')}円**`, inline: true },
           { name: '現在在庫', value: item.infinite ? '♾️ 無限' : `${item.stocks.length}個`, inline: true },
           { name: '注文状態', value: order.state, inline: true },
+          { name: '商品情報', value: productInfo(item).slice(0, 1024) || '商品説明はありません。', inline: false },
         );
 
       const row = new ActionRowBuilder().addComponents(
@@ -1602,6 +1727,7 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       const gData = getGuildData(targetGuild.id);
+      if (gData.blacklist?.[interaction.user.id]) { await interaction.reply({content:'❌ 現在レビュー投稿を利用できません。',flags:MessageFlags.Ephemeral}); return; }
       const productName = interaction.fields.getTextInputValue('rev_product').trim();
       const ratingValues = interaction.fields.getStringSelectValues('rev_rating');
       const rating = Math.min(5, Math.max(1, parseInt(ratingValues?.[0] || '5', 10)));
@@ -1835,6 +1961,7 @@ client.on(Events.InteractionCreate, async interaction => {
     }
 
     if (interaction.customId.startsWith('ticket_modal_')) {
+      if (isBlacklisted(data, interaction.user.id)) { await interaction.reply({content:'❌ 現在チケットを作成できません。',flags:MessageFlags.Ephemeral}); return; }
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const parts = interaction.customId.split('_');
       const type = parts[2];
@@ -1967,6 +2094,8 @@ client.on(Events.InteractionCreate, async interaction => {
 
   if (interaction.isButton()) {
     if (interaction.customId.startsWith('open_review_modal:')) {
+      const reviewData = getGuildData(interaction.guild?.id || '');
+      if (reviewData.blacklist?.[interaction.user.id]) { await interaction.reply({content:'❌ 現在レビュー投稿を利用できません。',flags:MessageFlags.Ephemeral}); return; }
       const parts = interaction.customId.split(':');
       const targetGuildId = parts[1];
       const expectedBuyerId = parts[2];
@@ -2055,6 +2184,8 @@ client.on(Events.InteractionCreate, async interaction => {
     const isStaff =
       interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
       (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
+
+    if (interaction.customId === 'dashboard_refresh') { if (!isStaff) { await interaction.reply({content:'❌ 管理者専用です。',flags:MessageFlags.Ephemeral}); return; } await interaction.update({embeds:[dashboardEmbed(guild,data)],components:[new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('dashboard_refresh').setLabel('🔄 更新').setStyle(ButtonStyle.Primary))]}); return; }
 
     if (interaction.customId.startsWith('escrow_claim:')) {
       if (!isStaff) {
@@ -2276,6 +2407,7 @@ client.on(Events.InteractionCreate, async interaction => {
     }
 
     if (interaction.customId.startsWith('ticket_open_btn_')) {
+      if (isBlacklisted(data, interaction.user.id)) { await interaction.reply({content:'❌ 現在チケットを作成できません。',flags:MessageFlags.Ephemeral}); return; }
       const parts = interaction.customId.split('_');
       const kind = parts[3];
       const catId = parts[4];
@@ -2324,8 +2456,10 @@ client.on(Events.InteractionCreate, async interaction => {
       if (!order) { await interaction.reply({content:'❌ 注文データが見つかりません。', flags: MessageFlags.Ephemeral}); return; }
       if (order.handledBy && order.handledBy !== interaction.user.id && ['order_payment','order_deliver'].includes(action)) { await interaction.reply({content:`❌ この注文は <@${order.handledBy}> が対応中です。`, flags: MessageFlags.Ephemeral}); return; }
       const before = order.state;
-      if (action === 'order_payment') order.state = ORDER_STATES.PAID;
-      else if (action === 'order_cancel') { order.state = ORDER_STATES.CANCELLED; await returnReservedStock(guild, order); }
+      if (action === 'order_start') { if (order.responseStartedAt && order.handledBy !== interaction.user.id) { await interaction.reply({content:`❌ <@${order.handledBy}> が対応中です。`,flags:MessageFlags.Ephemeral}); return; } order.handledBy=interaction.user.id; order.responseStartedAt=new Date().toISOString(); }
+      else if (action === 'order_complete') { if (order.handledBy !== interaction.user.id) { await interaction.reply({content:'❌ 対応を開始したスタッフのみ完了できます。',flags:MessageFlags.Ephemeral}); return; } order.responseCompletedAt=new Date().toISOString(); }
+      else if (action === 'order_payment') order.state = ORDER_STATES.PAID;
+      else if (action === 'order_cancel') { order.state = ORDER_STATES.CANCELLED; order.cancelledAt=new Date().toISOString(); await returnReservedStock(guild, order); }
       else if (action === 'order_refund') { order.state = ORDER_STATES.REFUNDED; }
       else if (action === 'order_deliver') {
         if (order.state !== ORDER_STATES.PAID) { await interaction.reply({content:'❌ 先に支払い確認を行ってください。', flags: MessageFlags.Ephemeral}); return; }
@@ -2333,6 +2467,8 @@ client.on(Events.InteractionCreate, async interaction => {
         let dmSuccess = true;
         try { const buyer = await client.users.fetch(order.buyerId); await buyer.send(`📦 注文 **${order.id}** の納品データです\n\n${order.reservedContent}`); } catch { dmSuccess = false; }
         if (!dmSuccess) { await interaction.reply({content:'⚠️ DM送信に失敗しました。注文は納品済みにせず、購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral}); order.state = ORDER_STATES.PAID; return; }
+        const buyerData=getUserData(data,order.buyerId); buyerData.purchases++; order.purchasedAt=new Date().toISOString();
+        if (data.config.vipRoleId && buyerData.purchases >= (data.config.vipThreshold||10)) { try { const bm=await guild.members.fetch(order.buyerId); await bm.roles.add(data.config.vipRoleId); } catch {} }
       } else { await interaction.reply({content:'❌ 未対応の操作です。', flags: MessageFlags.Ephemeral}); return; }
       order.handledBy = interaction.user.id; order.updatedAt = new Date().toISOString();
       await saveGuildData(guild);
