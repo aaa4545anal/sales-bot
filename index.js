@@ -1087,7 +1087,7 @@ for (const guild of c.guilds.cache.values()) {
       .setDescription('商品ごとの画像を設定します')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
       .addStringOption(o => o.setName('自販機').setDescription('対象の自販機').setRequired(true).setAutocomplete(true))
-      .addStringOption(o => o.setName('商品id').setDescription('対象商品のID').setRequired(true))
+      .addStringOption(o => o.setName('商品名').setDescription('対象商品の名前を入力').setRequired(true).setAutocomplete(true))
       .addAttachmentOption(o => o.setName('画像').setDescription('Discordへアップロードした画像').setRequired(false))
       .addStringOption(o => o.setName('画像url').setDescription('HTTPS形式の画像URL').setRequired(false)),
     new SlashCommandBuilder()
@@ -1123,7 +1123,7 @@ for (const guild of c.guilds.cache.values()) {
           .setRequired(false)
           .setAutocomplete(true)
       )
-      .addStringOption(o => o.setName('削除する商品id').setDescription('商品を1つ削除したい場合のみ商品IDを入力').setRequired(false))
+      .addStringOption(o => o.setName('削除する商品').setDescription('商品名を入力すると候補が表示されます').setRequired(false).setAutocomplete(true))
       .addBooleanOption(o => o.setName('自販機ごと削除').setDescription('Trueにすると選択した自販機を丸ごと削除します').setRequired(false)),
     new SlashCommandBuilder()
       .setName('認証パネル')
@@ -1178,16 +1178,20 @@ client.on(Events.InteractionCreate, async interaction => {
   if (interaction.isAutocomplete()) {
     if (!interaction.guild) return;
     const data = getGuildData(interaction.guild.id);
-    const focused = interaction.options.getFocused().toLowerCase();
-    const machines = Object.values(data.machines);
-    const choices = machines
-      .filter(m => m.name.toLowerCase().includes(focused))
-      .slice(0, 25)
-      .map(m => ({
-        name: `${m.name}（商品数: ${Object.keys(m.items || {}).length}件）`,
-        value: m.id,
-      }));
-    await interaction.respond(choices);
+    const focusedOption = interaction.options.getFocused(true);
+    const focused = String(focusedOption.value || '').toLowerCase();
+    const machineCommands = ['自販機商品追加', '自販機設置', '自販機在庫確認', '商品画像設定'];
+    if (focusedOption.name === '自販機' || machineCommands.includes(interaction.commandName) && focusedOption.name === '自販機') {
+      const choices = Object.values(data.machines).filter(m => m.name.toLowerCase().includes(focused)).slice(0, 25).map(m => ({ name: `${m.name}（商品数: ${Object.keys(m.items || {}).length}件）`, value: m.id }));
+      await interaction.respond(choices); return;
+    }
+    if (focusedOption.name === '商品名' || focusedOption.name === '削除する商品') {
+      const machineId = interaction.options.getString('自販機');
+      const machines = machineId && data.machines[machineId] ? [data.machines[machineId]] : Object.values(data.machines);
+      const choices = machines.flatMap(m => Object.values(m.items || {}).map(item => ({ name: `${item.name}（${m.name} / 在庫: ${item.infinite ? '無限' : item.stocks.length}）`.slice(0, 100), value: item.name }))).filter(c => c.name.toLowerCase().includes(focused)).slice(0, 25);
+      await interaction.respond(choices); return;
+    }
+    await interaction.respond([]);
     return;
   }
 
@@ -1268,7 +1272,7 @@ client.on(Events.InteractionCreate, async interaction => {
     if (cmd === 'faq') { await interaction.reply({ embeds: [buildFaqEmbed(data)] }); return; }
     if (cmd === 'faq設定') { if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) { await interaction.reply({content:'❌ 管理者専用です。',flags:MessageFlags.Ephemeral}); return; } const f=data.config.faq; f.payment=interaction.options.getString('支払い')||f.payment; f.delivery=interaction.options.getString('納品')||f.delivery; f.refund=interaction.options.getString('返金')||f.refund; f.expiry=interaction.options.getString('期限')||f.expiry; f.contact=interaction.options.getString('問い合わせ')||f.contact; await saveGuildData(guild); await interaction.reply({content:'✅ FAQを保存しました。',flags:MessageFlags.Ephemeral}); return; }
     if (cmd === '管理ダッシュボード') { await interaction.reply({embeds:[dashboardEmbed(guild,data)],components:[new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('dashboard_refresh').setLabel('🔄 更新').setStyle(ButtonStyle.Primary))],flags:MessageFlags.Ephemeral}); return; }
-    if (cmd === '商品情報設定') { const machine=data.machines[interaction.options.getString('自販機')]; const item=machine?.items?.[interaction.options.getString('商品id')]; if(!item){await interaction.reply({content:'❌ 自販機または商品IDが見つかりません。',flags:MessageFlags.Ephemeral});return;} item.description=interaction.options.getString('説明')||item.description||''; item.usage=interaction.options.getString('利用方法')||item.usage||''; item.expiry=interaction.options.getString('利用期限')||item.expiry||''; item.notice=interaction.options.getString('注意事項')||item.notice||''; item.refundCondition=interaction.options.getString('返金条件')||item.refundCondition||''; await saveGuildData(guild); await refreshMachinePanels(guild,machine); await interaction.reply({content:`✅ ${item.name} の商品情報を保存しました。`,flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === '商品情報設定') { const machine=data.machines[interaction.options.getString('自販機')]; const item=machine?.items?.[interaction.options.getString('商品id')]; if(!item){await interaction.reply({content:'❌ 自販機または商品名が見つかりません。',flags:MessageFlags.Ephemeral});return;} item.description=interaction.options.getString('説明')||item.description||''; item.usage=interaction.options.getString('利用方法')||item.usage||''; item.expiry=interaction.options.getString('利用期限')||item.expiry||''; item.notice=interaction.options.getString('注意事項')||item.notice||''; item.refundCondition=interaction.options.getString('返金条件')||item.refundCondition||''; await saveGuildData(guild); await refreshMachinePanels(guild,machine); await interaction.reply({content:`✅ ${item.name} の商品情報を保存しました。`,flags:MessageFlags.Ephemeral}); return; }
     if (cmd === 'クーポン作成') { const code=interaction.options.getString('コード').trim().toUpperCase(); data.coupons[code]={code,type:interaction.options.getString('種類')==='rate'?'rate':'amount',value:Math.max(0,interaction.options.getInteger('値')),maxUses:Math.max(1,interaction.options.getInteger('回数')),perUserLimit:Math.max(1,interaction.options.getInteger('ユーザー回数')),expiresAt:interaction.options.getString('期限')?new Date(interaction.options.getString('期限')).toISOString():null,usedCount:0,enabled:true,createdBy:interaction.user.id}; await saveGuildData(guild); await interaction.reply({content:`✅ クーポン **${code}** を作成しました。`,flags:MessageFlags.Ephemeral}); return; }
     if (cmd === 'クーポン停止') { const code=interaction.options.getString('コード').toUpperCase(); if(!data.coupons[code]){await interaction.reply({content:'❌ クーポンがありません。',flags:MessageFlags.Ephemeral});return;} data.coupons[code].enabled=false; await saveGuildData(guild); await interaction.reply({content:`✅ ${code} を停止しました。`,flags:MessageFlags.Ephemeral}); return; }
     if (cmd === 'クーポン確認') { const text=Object.values(data.coupons).map(c=>`${c.code}: ${c.enabled?'有効':'停止'} / ${c.type==='rate'?c.value+'%':c.value+'円'} / ${c.usedCount}/${c.maxUses}`).join('\n')||'なし'; await interaction.reply({content:text,flags:MessageFlags.Ephemeral}); return; }
@@ -1443,8 +1447,9 @@ client.on(Events.InteractionCreate, async interaction => {
 
     if (cmd === '商品画像設定') {
       const machine = data.machines[interaction.options.getString('自販機')];
-      const item = machine?.items?.[interaction.options.getString('商品id')];
-      if (!item) { await interaction.reply({content:'❌ 自販機または商品IDが見つかりません。',flags:MessageFlags.Ephemeral}); return; }
+      const productName = interaction.options.getString('商品名');
+      const item = machine ? Object.values(machine.items || {}).find(i => i.name === productName) : null;
+      if (!item) { await interaction.reply({content:'❌ 自販機または商品名が見つかりません。',flags:MessageFlags.Ephemeral}); return; }
       const attachment = interaction.options.getAttachment('画像');
       const url = interaction.options.getString('画像url')?.trim() || attachment?.url || '';
       if (url && !/^https:\/\//i.test(url)) { await interaction.reply({content:'❌ 画像URLはHTTPS形式で指定してください。',flags:MessageFlags.Ephemeral}); return; }
@@ -1543,7 +1548,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
     if (cmd === '自販機在庫確認') {
       const machineId = interaction.options.getString('自販機');
-      const deleteItemId = interaction.options.getString('削除する商品id');
+      const deleteItemName = interaction.options.getString('削除する商品');
       const deleteMachine = interaction.options.getBoolean('自販機ごと削除');
 
       if (deleteMachine) {
@@ -1558,12 +1563,13 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
-      if (deleteItemId) {
+      if (deleteItemName) {
         let deleted = false;
         for (const m of Object.values(data.machines)) {
-          if (m.items && m.items[deleteItemId]) {
-            const deletedName = m.items[deleteItemId].name;
-            delete m.items[deleteItemId];
+          const matchedItem = m.items && Object.values(m.items).find(item => item.name === deleteItemName);
+          if (matchedItem) {
+            const deletedName = matchedItem.name;
+            delete m.items[matchedItem.id];
             await saveGuildData(guild);
             await refreshMachinePanels(guild, m);
             await interaction.reply({
@@ -1575,7 +1581,7 @@ client.on(Events.InteractionCreate, async interaction => {
           }
         }
         if (!deleted) {
-          await interaction.reply({ content: '❌ 指定された商品IDが見つかりませんでした。', flags: MessageFlags.Ephemeral });
+          await interaction.reply({ content: '❌ 指定された商品名が見つかりませんでした。', flags: MessageFlags.Ephemeral });
         }
         return;
       }
