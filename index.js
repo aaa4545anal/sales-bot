@@ -809,7 +809,44 @@ const client = new Client({
 client.once(Events.ClientReady, async c => {
   console.log(`ログイン: ${c.user.tag} | AIレビュー生成: ${GEMINI_API_KEY ? '有効' : '未設定（定型文モード）'}`);
   await loadAllGuildData(c);
+// 6000件への移行をサーバーごとに一度だけ実行
+for (const guild of c.guilds.cache.values()) {
+  const data = getGuildData(guild.id);
 
+  if (data.counter6000Migrated) continue;
+
+  const targets = [
+    ['manual', data.config.achievementChannelId],
+    ['vending', data.config.vendingAchievementChannelId],
+  ];
+
+  // 先に /初期設定 で対象チャンネルを設定してください
+  if (!targets.some(([, channelId]) => channelId)) continue;
+
+  try {
+    for (const [kind, channelId] of targets) {
+      data.counts[kind] = 6000;
+
+      if (!channelId) continue;
+
+      const channel = await guild.channels.fetch(channelId);
+      if (!channel) {
+        throw new Error(`チャンネルが見つかりません: ${channelId}`);
+      }
+
+      const newName = formatCounterChannelName(channel.name, 6000);
+
+      if (channel.name !== newName) {
+        await channel.setName(newName, '実績カウンターの初期データ移行');
+      }
+    }
+
+    data.counter6000Migrated = true;
+    await saveGuildData(guild);
+  } catch (error) {
+    console.error(`[実績6000件への移行失敗] ${guild.name}:`, error);
+  }
+}
   const commands = [
     new SlashCommandBuilder()
       .setName('実績')
