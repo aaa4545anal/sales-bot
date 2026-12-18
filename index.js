@@ -753,7 +753,8 @@ function buildVendingPayload(guild, machine) {
             const maxBuy = item.maxBuy || 1;
             return (
               `**${item.name}**\n` +
-              `\`\`\`\n価格: ${priceLabel} | 在庫: ${stockLabel}\nオプション数: 0個  最大購入: ${maxBuy}個\n${productInfo(item)}\n\`\`\``
+              `\`\`\`\n価格: ${priceLabel} | 在庫: ${stockLabel}\nオプション数: 0個  最大購入: ${maxBuy}個\n${productInfo(item)}\n\`\`\`` +
+              (item.imageUrl ? `\n[🖼️ 商品画像を表示](${item.imageUrl})` : '')
             );
           })
           .join('\n');
@@ -1081,6 +1082,14 @@ for (const guild of c.guilds.cache.values()) {
       .addStringOption(o => o.setName('自販機').setDescription('画像を設定する自販機').setRequired(true).setAutocomplete(true))
       .addAttachmentOption(o => o.setName('画像').setDescription('Discordへアップロードした画像').setRequired(false))
       .addStringOption(o => o.setName('画像url').setDescription('HTTPS形式の画像URL（削除する場合は空欄）').setRequired(false)),
+    new SlashCommandBuilder()
+      .setName('商品画像設定')
+      .setDescription('商品ごとの画像を設定します')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o => o.setName('自販機').setDescription('対象の自販機').setRequired(true).setAutocomplete(true))
+      .addStringOption(o => o.setName('商品id').setDescription('対象商品のID').setRequired(true))
+      .addAttachmentOption(o => o.setName('画像').setDescription('Discordへアップロードした画像').setRequired(false))
+      .addStringOption(o => o.setName('画像url').setDescription('HTTPS形式の画像URL').setRequired(false)),
     new SlashCommandBuilder()
       .setName('自販機商品追加')
       .setDescription('指定した自販機に商品を登録・在庫を追加します（無限在庫対応）')
@@ -1432,6 +1441,20 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
+    if (cmd === '商品画像設定') {
+      const machine = data.machines[interaction.options.getString('自販機')];
+      const item = machine?.items?.[interaction.options.getString('商品id')];
+      if (!item) { await interaction.reply({content:'❌ 自販機または商品IDが見つかりません。',flags:MessageFlags.Ephemeral}); return; }
+      const attachment = interaction.options.getAttachment('画像');
+      const url = interaction.options.getString('画像url')?.trim() || attachment?.url || '';
+      if (url && !/^https:\/\//i.test(url)) { await interaction.reply({content:'❌ 画像URLはHTTPS形式で指定してください。',flags:MessageFlags.Ephemeral}); return; }
+      item.imageUrl = url || null;
+      await saveGuildData(guild);
+      await refreshMachinePanels(guild, machine);
+      await interaction.reply({content: url ? `✅ 商品「${item.name}」の画像を設定しました。` : `✅ 商品「${item.name}」の画像を削除しました。`,flags:MessageFlags.Ephemeral});
+      return;
+    }
+
     if (cmd === '自販機商品追加') {
       const machineId = interaction.options.getString('自販機');
       const machine = data.machines[machineId];
@@ -1725,6 +1748,7 @@ client.on(Events.InteractionCreate, async interaction => {
           { name: '注文状態', value: order.state, inline: true },
           { name: '商品情報', value: productInfo(item).slice(0, 1024) || '商品説明はありません。', inline: false },
         );
+      if (item.imageUrl) embed.setImage(item.imageUrl);
 
       const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId(`order_payment:${orderId}`).setLabel('✅ 支払い確認（スタッフ用）').setStyle(ButtonStyle.Success),
