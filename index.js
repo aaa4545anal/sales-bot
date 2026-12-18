@@ -762,6 +762,7 @@ function buildVendingPayload(guild, machine) {
     .setColor(0x2ECC71)
     .setTitle(machine.name || '自販機')
     .setDescription(`${intro}\n\n${itemBlocks}`.slice(0, 4096));
+  if (machine.imageUrl) embed.setImage(machine.imageUrl);
 
   const availableItems = items.filter(isItemAvailable);
   if (availableItems.length === 0) {
@@ -1073,6 +1074,13 @@ for (const guild of c.guilds.cache.values()) {
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
       .addStringOption(o => o.setName('自販機名').setDescription('例: 自販機 / サブスク自販機').setRequired(true))
       .addStringOption(o => o.setName('説明').setDescription('パネルに表示する説明文（省略可）').setRequired(false)),
+    new SlashCommandBuilder()
+      .setName('自販機画像設定')
+      .setDescription('自販機パネルに表示する画像を設定します')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o => o.setName('自販機').setDescription('画像を設定する自販機').setRequired(true).setAutocomplete(true))
+      .addAttachmentOption(o => o.setName('画像').setDescription('Discordへアップロードした画像').setRequired(false))
+      .addStringOption(o => o.setName('画像url').setDescription('HTTPS形式の画像URL（削除する場合は空欄）').setRequired(false)),
     new SlashCommandBuilder()
       .setName('自販機商品追加')
       .setDescription('指定した自販機に商品を登録・在庫を追加します（無限在庫対応）')
@@ -1407,6 +1415,20 @@ client.on(Events.InteractionCreate, async interaction => {
         content: `✅ 新しい自動販売機「**${name}**」を作成しました！\n続けて \`/自販機商品追加 自販機:${name}\` で商品を追加し、\`/自販機設置 自販機:${name}\` でチャンネルに設置できます。`,
         flags: MessageFlags.Ephemeral,
       });
+      return;
+    }
+
+    if (cmd === '自販機画像設定') {
+      const machineId = interaction.options.getString('自販機');
+      const machine = data.machines[machineId];
+      if (!machine) { await interaction.reply({content:'❌ 指定された自販機が見つかりません。',flags:MessageFlags.Ephemeral}); return; }
+      const attachment = interaction.options.getAttachment('画像');
+      const url = interaction.options.getString('画像url')?.trim() || attachment?.url || '';
+      if (url && !/^https:\/\//i.test(url)) { await interaction.reply({content:'❌ 画像URLはHTTPS形式で指定してください。',flags:MessageFlags.Ephemeral}); return; }
+      machine.imageUrl = url || null;
+      await saveGuildData(guild);
+      await refreshMachinePanels(guild, machine);
+      await interaction.reply({content: url ? `✅ 「${machine.name}」の画像を設定しました。既存パネルも更新しました。` : `✅ 「${machine.name}」の画像を削除しました。`,flags:MessageFlags.Ephemeral});
       return;
     }
 
