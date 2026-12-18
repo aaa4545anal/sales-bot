@@ -239,11 +239,15 @@ function getGuildData(guildId) {
       },
       machines: {},
       escrows: {},
+      orders: {},
+      orderSeq: 0,
     });
   }
   const data = store.get(guildId);
   if (!data.machines) data.machines = {};
   if (!data.escrows) data.escrows = {};
+  if (!data.orders) data.orders = {};
+  if (!Number.isInteger(data.orderSeq)) data.orderSeq = Object.keys(data.orders).length;
   if (!data.counts) data.counts = { manual: 6000, vending: 6000 };
   if (data.counts.manual === undefined) data.counts.manual = 6000;
   if (data.counts.vending === undefined) data.counts.vending = 6000;
@@ -268,6 +272,95 @@ function getGuildData(guildId) {
   }
 
   return data;
+}
+
+const ORDER_STATES = Object.freeze({
+  WAITING_PAYMENT: '支払い待ち',
+  PAYMENT_REVIEW: '支払い確認中',
+  PAID: '支払い済み',
+  DELIVERED: '納品済み',
+  CANCELLED: 'キャンセル',
+  REFUNDED: '返金済み',
+});
+const RESERVATION_TIMEOUT_MS = 15 * 60 * 1000;
+
+function nextOrderNumber(data) {
+  data.orderSeq = (Number(data.orderSeq) || 0) + 1;
+  return `ORD-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}-${String(data.orderSeq).padStart(5, '0')}`;
+}
+
+function isStaffMember(interaction, data) {
+  return Boolean(interaction.member?.permissions?.has(PermissionFlagsBits.Administrator) ||
+    (data.config.staffRoleId && interaction.member?.roles?.cache?.has(data.config.staffRoleId)));
+}
+
+async function sendLog(guild, content, embeds = []) {
+  const data = getGuildData(guild.id);
+  if (!data.config.logChannelId) return;
+  try {
+    const channel = await guild.channels.fetch(data.config.logChannelId);
+    if (channel) await channel.send({ content, embeds });
+  } catch (error) {
+    console.error('ログ送信失敗:', error.message);
+  }
+}
+
+async function returnReservedStock(guild, order) {
+  if (!order || order.stockReturned || order.infinite) return;
+  const data = getGuildData(guild.id);
+  const machine = data.machines[order.machineId];
+  const item = machine?.items?.[order.itemId];
+  if (item) {
+    item.stocks = Array.isArray(item.stocks) ? item.stocks : [];
+    item.stocks.unshift(order.reservedContent);
+    order.stockReturned = true;
+    await saveGuildData(guild);
+    await refreshMachinePanels(guild, machine);
+  }
+}
+
+function scheduleOrderExpiry(guild, order) {
+  const delay = Math.max(1000, (order.reservationExpiresAt || Date.now() + RESERVATION_TIMEOUT_MS) - Date.now());
+  setTimeout(async () => {
+    const current = getGuildData(guild.id).orders?.[order.id];
+    if (!current || current.state !== ORDER_STATES.WAITING_PAYMENT) return;
+    current.state = ORDER_STATES.CANCELLED;
+    current.cancelReason = '支払い確認期限切れ';
+    current.updatedAt = new Date().toISOString();
+    await returnReservedStock(guild, current);
+    await sendLog(guild, `⏱️ 注文自動キャンセル | 注文番号: **${current.id}** | 理由: 支払い確認期限切れ`);
+    await saveGuildData(guild);
+  }, delay).unref?.();
+}
+
+function buildOrderStaffButtons(order) {
+  const rows = [];
+  if (order.state === ORDER_STATES.WAITING_PAYMENT) {
+    rows.push(new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払い確認').setStyle(ButtonStyle.Success));
+  }
+  if (order.state === ORDER_STATES.PAID) {
+    rows.push(new ButtonBuilder().setCustomId(`order_deliver:${order.id}`).setLabel('📦 商品納品').setStyle(ButtonStyle.Primary));
+  }
+  if (![ORDER_STATES.DELIVERED, ORDER_STATES.CANCELLED, ORDER_STATES.REFUNDED].includes(order.state)) {
+    rows.push(new ButtonBuilder().setCustomId(`order_cancel:${order.id}`).setLabel('キャンセル').setStyle(ButtonStyle.Danger));
+  }
+  if (order.state === ORDER_STATES.DELIVERED || order.state === ORDER_STATES.PAID) {
+    rows.push(new ButtonBuilder().setCustomId(`order_refund:${order.id}`).setLabel('返金済み').setStyle(ButtonStyle.Secondary));
+  }
+  return rows.length ? [new ActionRowBuilder().addComponents(rows)] : [];
+}
+
+function buildOrderEmbed(order) {
+  return new EmbedBuilder().setColor(order.state === ORDER_STATES.DELIVERED ? 0x2ECC71 : 0xF1C40F)
+    .setTitle(`🧾 注文 ${order.id}`)
+    .addFields(
+      { name: '購入者', value: `<@${order.buyerId}>`, inline: true },
+      { name: '商品', value: order.productName, inline: true },
+      { name: '金額', value: `${Number(order.amount).toLocaleString('ja-JP')}円`, inline: true },
+      { name: '状態', value: order.state, inline: true },
+      { name: '購入日時', value: `<t:${Math.floor(new Date(order.createdAt).getTime() / 1000)}:f>`, inline: true },
+      { name: '担当スタッフ', value: order.handledBy ? `<@${order.handledBy}>` : '未対応', inline: true },
+    );
 }
 
 async function saveGuildData(guild) {
@@ -945,6 +1038,15 @@ for (const guild of c.guilds.cache.values()) {
       .setName('お知らせ')
       .setDescription('きれいな埋め込みメッセージ（ルール・料金表など）を作成します')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+    new SlashCommandBuilder()
+      .setName('注文履歴')
+      .setDescription('自分の注文履歴を確認します（管理者は全注文を確認できます）')
+      .addUserOption(o => o.setName('ユーザー').setDescription('管理者のみ指定可能').setRequired(false)),
+    new SlashCommandBuilder()
+      .setName('売上')
+      .setDescription('管理者向けの売上集計を表示します')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o => o.setName('期間').setDescription('集計期間').setRequired(true).addChoices({name:'今日',value:'today'},{name:'今月',value:'month'},{name:'商品別',value:'product'})),
   ];
 
   try {
@@ -1023,6 +1125,28 @@ client.on(Events.InteractionCreate, async interaction => {
 
     if (cmd === '実績記入') {
       await interaction.showModal(buildReviewModal(guild.id));
+      return;
+    }
+
+    if (cmd === '注文履歴') {
+      const requestedUser = interaction.options.getUser('ユーザー');
+      if (requestedUser && !interaction.member.permissions.has(PermissionFlagsBits.Administrator)) {
+        await interaction.reply({ content: '❌ 他ユーザーの注文履歴は管理者のみ確認できます。', flags: MessageFlags.Ephemeral }); return;
+      }
+      const buyerId = requestedUser?.id || interaction.user.id;
+      const orders = Object.values(data.orders).filter(o => o.buyerId === buyerId).sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 15);
+      await interaction.reply({ embeds: [new EmbedBuilder().setColor(0x3498DB).setTitle(`🧾 ${requestedUser ? requestedUser.tag : 'あなた'}の注文履歴`).setDescription(orders.length ? orders.map(o => `**${o.id}** | ${o.productName} | ${Number(o.amount).toLocaleString('ja-JP')}円 | **${o.state}**`).join('\n') : '注文履歴はありません。')], flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (cmd === '売上') {
+      if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) { await interaction.reply({content:'❌ 管理者専用です。', flags: MessageFlags.Ephemeral}); return; }
+      const period = interaction.options.getString('期間');
+      const now = new Date();
+      const orders = Object.values(data.orders).filter(o => [ORDER_STATES.PAID, ORDER_STATES.DELIVERED].includes(o.state));
+      const filtered = orders.filter(o => { const d=new Date(o.createdAt); return period==='today' ? d.toDateString()===now.toDateString() : period==='month' ? d.getFullYear()===now.getFullYear() && d.getMonth()===now.getMonth() : true; });
+      const byProduct = new Map(); filtered.forEach(o => byProduct.set(o.productName, (byProduct.get(o.productName)||0)+Number(o.amount)));
+      await interaction.reply({ embeds: [new EmbedBuilder().setColor(0x2ECC71).setTitle(`📊 売上集計（${period}）`).addFields({name:'注文数',value:String(filtered.length),inline:true},{name:'売上合計',value:`${filtered.reduce((s,o)=>s+Number(o.amount),0).toLocaleString('ja-JP')}円`,inline:true},{name:'商品別売上',value:[...byProduct].map(([k,v])=>`${k}: ${v.toLocaleString('ja-JP')}円`).join('\n')||'なし'})], flags: MessageFlags.Ephemeral });
       return;
     }
 
@@ -1407,6 +1531,19 @@ client.on(Events.InteractionCreate, async interaction => {
 
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
+      const reservedContent = item.infinite ? item.stocks[0] : item.stocks.shift();
+      const orderId = nextOrderNumber(data);
+      const order = {
+        id: orderId, buyerId: interaction.user.id, productName: item.name, amount: item.price,
+        machineId, itemId, infinite: Boolean(item.infinite), reservedContent,
+        state: ORDER_STATES.WAITING_PAYMENT, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        reservationExpiresAt: new Date(Date.now() + RESERVATION_TIMEOUT_MS).toISOString(), stockReturned: false,
+      };
+      data.orders[orderId] = order;
+      await saveGuildData(guild);
+      if (!item.infinite) await refreshMachinePanels(guild, machine);
+      scheduleOrderExpiry(guild, order);
+
       const overwrites = [
         { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
         { id: interaction.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
@@ -1422,7 +1559,7 @@ client.on(Events.InteractionCreate, async interaction => {
       const ch = await guild.channels.create({
         name: `購入-${interaction.user.username}`.slice(0, 30),
         type: ChannelType.GuildText,
-        topic: `vending:${machineId}:${itemId}:${interaction.user.id}`,
+        topic: `vending:${orderId}:${machineId}:${itemId}:${interaction.user.id}`,
         permissionOverwrites: overwrites,
       });
 
@@ -1431,24 +1568,21 @@ client.on(Events.InteractionCreate, async interaction => {
         .setTitle(`🛒 ${machine.name} — お支払い手続き`)
         .setDescription(
           `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
-          `運営スタッフがお支払いを確認次第、下のボタンを押すと**DMへ商品が自動納品**されます。`
+          `注文番号 **${orderId}** を発行しました。支払い確認後、スタッフが納品します。\n` +
+          `支払い確認期限: <t:${Math.floor(new Date(order.reservationExpiresAt).getTime() / 1000)}:R>`
         )
         .addFields(
           { name: '自販機', value: machine.name, inline: true },
           { name: '購入商品', value: item.name, inline: true },
           { name: 'お支払い金額', value: `**${item.price.toLocaleString('ja-JP')}円**`, inline: true },
           { name: '現在在庫', value: item.infinite ? '♾️ 無限' : `${item.stocks.length}個`, inline: true },
+          { name: '注文状態', value: order.state, inline: true },
         );
 
       const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId(`vending_approve:${machineId}:${itemId}:${interaction.user.id}`)
-          .setLabel('✅ 支払い確認・自動納品（スタッフ用）')
-          .setStyle(ButtonStyle.Success),
-        new ButtonBuilder()
-          .setCustomId('ticket_close_btn')
-          .setLabel('🔒 キャンセル・閉じる')
-          .setStyle(ButtonStyle.Danger)
+        new ButtonBuilder().setCustomId(`order_payment:${orderId}`).setLabel('✅ 支払い確認（スタッフ用）').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`order_cancel:${orderId}`).setLabel('注文キャンセル').setStyle(ButtonStyle.Danger),
+        new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🔒 閉じる').setStyle(ButtonStyle.Secondary)
       );
 
       const staffPing = data.config.staffRoleId ? `<@&${data.config.staffRoleId}>` : '';
@@ -2183,6 +2317,30 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
+    if (interaction.customId.startsWith('order_')) {
+      if (!isStaffMember(interaction, data)) { await interaction.reply({content:'❌ スタッフ専用です。', flags: MessageFlags.Ephemeral}); return; }
+      const [action, orderId] = interaction.customId.split(':');
+      const order = data.orders[orderId];
+      if (!order) { await interaction.reply({content:'❌ 注文データが見つかりません。', flags: MessageFlags.Ephemeral}); return; }
+      if (order.handledBy && order.handledBy !== interaction.user.id && ['order_payment','order_deliver'].includes(action)) { await interaction.reply({content:`❌ この注文は <@${order.handledBy}> が対応中です。`, flags: MessageFlags.Ephemeral}); return; }
+      const before = order.state;
+      if (action === 'order_payment') order.state = ORDER_STATES.PAID;
+      else if (action === 'order_cancel') { order.state = ORDER_STATES.CANCELLED; await returnReservedStock(guild, order); }
+      else if (action === 'order_refund') { order.state = ORDER_STATES.REFUNDED; }
+      else if (action === 'order_deliver') {
+        if (order.state !== ORDER_STATES.PAID) { await interaction.reply({content:'❌ 先に支払い確認を行ってください。', flags: MessageFlags.Ephemeral}); return; }
+        order.state = ORDER_STATES.DELIVERED;
+        let dmSuccess = true;
+        try { const buyer = await client.users.fetch(order.buyerId); await buyer.send(`📦 注文 **${order.id}** の納品データです\n\n${order.reservedContent}`); } catch { dmSuccess = false; }
+        if (!dmSuccess) { await interaction.reply({content:'⚠️ DM送信に失敗しました。注文は納品済みにせず、購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral}); order.state = ORDER_STATES.PAID; return; }
+      } else { await interaction.reply({content:'❌ 未対応の操作です。', flags: MessageFlags.Ephemeral}); return; }
+      order.handledBy = interaction.user.id; order.updatedAt = new Date().toISOString();
+      await saveGuildData(guild);
+      await sendLog(guild, `🧾 注文状態変更 | **${order.id}** | ${before} → **${order.state}** | 操作スタッフ: <@${interaction.user.id}> | 時刻: <t:${Math.floor(Date.now()/1000)}:f>`);
+      await interaction.update({ embeds: [buildOrderEmbed(order)], components: buildOrderStaffButtons(order) });
+      return;
+    }
+
     if (interaction.customId.startsWith('vending_approve:')) {
       if (!isStaff) {
         await interaction.reply({ content: '❌ このボタンはスタッフのみ使用できます。', flags: MessageFlags.Ephemeral });
@@ -2273,6 +2431,7 @@ client.on(Events.InteractionCreate, async interaction => {
       }
       return;
     }
+
 
     if (interaction.customId === 'ticket_close_btn') {
       const targetChannel = interaction.channel;
