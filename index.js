@@ -232,6 +232,7 @@ async function generateDynamicReview(productName, fallbackReviews) {
 // 3. 永続データベース（自販機・仲介・実績カウンター保存）
 // ==========================================
 const store = new Map();
+const dbBlockedGuilds = new Set(); // DB復元に失敗したサーバーは空データで上書きしない
 
 function getGuildData(guildId) {
   if (!store.has(guildId)) {
@@ -552,6 +553,11 @@ function dashboardEmbed(guild, data) {
 }
 
 async function saveGuildData(guild) {
+  if (dbBlockedGuilds.has(guild.id)) {
+    console.warn(`[保存ブロック] ${guild.name} はDB復元に失敗しているため上書きを中止しました`);
+    return;
+  }
+
   const data = getGuildData(guild.id);
   let dbChannel = data.config.dbChannelId
     ? guild.channels.cache.get(data.config.dbChannelId)
@@ -602,18 +608,40 @@ async function loadAllGuildData(client) {
     const dbChannel = guild.channels.cache.find(c => c.name === 'bot-database' && c.type === ChannelType.GuildText);
     if (!dbChannel) continue;
     try {
-      const msgs = await dbChannel.messages.fetch({ limit: 5 });
-      const botMsg = msgs.find(m => m.author.id === client.user.id && m.attachments.size > 0);
-      if (botMsg) {
-        const url = botMsg.attachments.first().url;
-        const res = await fetch(url);
-        const parsed = await res.json();
-        parsed.config.dbChannelId = dbChannel.id;
-        store.set(guild.id, parsed);
-        getGuildData(guild.id);
-        console.log(`[DB復元] ${guild.name} のデータを読み込みました`);
+      const msgs = await dbChannel.messages.fetch({ limit: 20 });
+      const candidates = [...msgs.values()].filter(
+        m => m.author.id === client.user.id && m.attachments.size > 0
+      );
+      if (candidates.length === 0) continue;
+
+      let restored = null;
+      for (const msg of candidates) {
+        try {
+          const url = msg.attachments.first().url;
+          const res = await fetch(url);
+          if (!res.ok) continue;
+          const parsed = await res.json();
+          if (parsed && typeof parsed === 'object') {
+            restored = parsed;
+            break;
+          }
+        } catch {}
       }
+
+      if (!restored) {
+        dbBlockedGuilds.add(guild.id);
+        console.error(`[DB復元失敗] ${guild.name}: 有効なJSONが見つからないため上書きを保護しました`);
+        continue;
+      }
+
+      if (!restored.config) restored.config = {};
+      restored.config.dbChannelId = dbChannel.id;
+      store.set(guild.id, restored);
+      getGuildData(guild.id);
+      dbBlockedGuilds.delete(guild.id);
+      console.log(`[DB復元] ${guild.name} のデータを読み込みました（自販機数: ${Object.keys(restored.machines || {}).length}）`);
     } catch (e) {
+      dbBlockedGuilds.add(guild.id);
       console.error(`[DB復元失敗] ${guild.name}:`, e);
     }
   }
@@ -1852,12 +1880,29 @@ client.on(Events.InteractionCreate, async interaction => {
       await saveGuildData(guild);
 
       const isFree = Number(order.amount) === 0;
+
+      // 0円商品はレビューを待たずに先にその場で納品する
+      let freeDelivered = false;
+      if (isFree) {
+        try {
+          await deliverOrderToBuyer(guild, order);
+          order.state = ORDER_STATES.DELIVERED;
+          order.updatedAt = new Date().toISOString();
+          await saveGuildData(guild);
+          freeDelivered = true;
+        } catch (err) {
+          console.error('無料商品即時納品エラー:', err);
+        }
+      }
+
       const embed = new EmbedBuilder()
         .setColor(0x2ECC71)
         .setTitle(isFree ? `🎁 ${machine.name} — 無料受け取り` : `🛒 ${machine.name} — お支払い手続き`)
         .setDescription(
           isFree
-            ? `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n下の **「✍️ 実績レビューを記入する」** を投稿するとDMに商品が届きます。`
+            ? (freeDelivered
+                ? `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n📦 **先に商品をDM（受信できない場合はこのチャンネル）へお届けしました。**\nよければ下の **「✍️ 実績レビューを記入する」** から感想をご記入ください。`
+                : `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n⚠️ 商品の自動送信に失敗しました。スタッフにお問い合わせください。`)
             : `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
               `注文番号 **${orderId}** を発行しました。\n` +
               `① PayPay URLを送信 → ② スタッフが認証 → ③ 「📦 商品を受け取る」 → ④ 実績レビュー記入\n` +
@@ -1874,7 +1919,7 @@ client.on(Events.InteractionCreate, async interaction => {
       if (item.imageUrl) embed.setImage(item.imageUrl);
 
       const orderComponents = buildOrderComponents(order);
-      if (Number(order.amount) > 0) {
+      if (!isFree) {
         orderComponents.unshift(new ActionRowBuilder().addComponents(
           new ButtonBuilder().setCustomId(`order_payment_url:${orderId}`).setLabel('💴 PayPay URLを送る（購入者）').setStyle(ButtonStyle.Primary),
         ));
