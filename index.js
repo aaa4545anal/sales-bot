@@ -365,7 +365,7 @@ function buildOrderStaffButtons(order) {
   const rows = [];
   if (!order.responseStartedAt && ![ORDER_STATES.DELIVERED, ORDER_STATES.CANCELLED, ORDER_STATES.REFUNDED].includes(order.state)) rows.push(new ButtonBuilder().setCustomId(`order_start:${order.id}`).setLabel('🙋 対応を開始').setStyle(ButtonStyle.Secondary));
   if (order.responseStartedAt && !order.responseCompletedAt) rows.push(new ButtonBuilder().setCustomId(`order_complete:${order.id}`).setLabel('✅ 対応完了').setStyle(ButtonStyle.Secondary));
-  if (order.state === ORDER_STATES.WAITING_PAYMENT) {
+  if ([ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) {
     rows.push(new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払い確認').setStyle(ButtonStyle.Success));
   }
   if (order.state === ORDER_STATES.PAID && Number(order.amount) > 0) {
@@ -403,17 +403,27 @@ function buildOrderEmbed(order) {
 }
 
 async function deliverOrderToBuyer(guild, order) {
-  const buyer = await client.users.fetch(order.buyerId);
   const reviewRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`open_review_modal:${guild.id}:${order.buyerId}:${encodeURIComponent(order.productName.slice(0, 40))}:${order.id}`)
       .setLabel('✍️ 実績レビューを書く')
       .setStyle(ButtonStyle.Success),
   );
-  await buyer.send({
-    content: `📦 注文 **${order.id}** の納品データです\n\n${order.reservedContent}`,
-    components: [reviewRow],
-  });
+  try {
+    const buyer = await client.users.fetch(order.buyerId);
+    await buyer.send({
+      content: `📦 注文 **${order.id}** の納品データです\n\n${order.reservedContent}`,
+      components: [reviewRow],
+    });
+  } catch {
+    const orderChannel = order.channelId ? await guild.channels.fetch(order.channelId) : null;
+    if (!orderChannel?.isTextBased()) throw new Error('DM送信と注文チャンネル納品の両方に失敗しました');
+    await orderChannel.send({
+      content: `⚠️ <@${order.buyerId}> さんのDMを受信できないため、この購入チャンネル内で納品します。\n📦 注文 **${order.id}** の納品データです\n\n${order.reservedContent}`,
+      components: [reviewRow],
+    });
+    order.deliveryMethod = '注文チャンネル（DM拒否）';
+  }
   const data = getGuildData(guild.id);
   const buyerData = getUserData(data, order.buyerId);
   buyerData.purchases++;
@@ -424,6 +434,7 @@ async function deliverOrderToBuyer(guild, order) {
       await member.roles.add(data.config.vipRoleId);
     } catch {}
   }
+  return true;
 }
 
 function getUserData(data, userId) {
@@ -1827,6 +1838,12 @@ client.on(Events.InteractionCreate, async interaction => {
       );
       if (/^https?:\/\//i.test(order.paypayUrl)) approveRow.addComponents(new ButtonBuilder().setLabel('🔗 PayPayを開く').setStyle(ButtonStyle.Link).setURL(order.paypayUrl));
       await sendLog(interaction.guild, `💴 PayPay URL受信\n注文: **${order.id}**\n購入者: <@${order.buyerId}>\nURL（長押しでコピー）: ${order.paypayUrl}`, [], [approveRow]);
+      if (order.channelId) {
+        try {
+          const orderChannel = await interaction.guild.channels.fetch(order.channelId);
+          if (orderChannel?.isTextBased()) await orderChannel.send({ content: '⏳ PayPay URLを受信しました。スタッフの支払い確認を待っています。', embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) });
+        } catch {}
+      }
       await interaction.reply({content:'✅ PayPay URLをスタッフへ送信しました。確認後に納品されます。',flags:MessageFlags.Ephemeral}); return;
     }
     if (interaction.customId.startsWith('review_submit_modal:')) {
