@@ -1815,12 +1815,16 @@ client.on(Events.InteractionCreate, async interaction => {
     if (interaction.customId.startsWith('order_paypay_modal:')) {
       const orderId = interaction.customId.split(':')[1]; const order = getGuildData(interaction.guild?.id || '').orders?.[orderId];
       if (!order || order.buyerId !== interaction.user.id) { await interaction.reply({content:'❌ 注文が見つかりません。',flags:MessageFlags.Ephemeral}); return; }
+      if (![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) { await interaction.reply({content:'❌ この注文はすでにキャンセルまたは処理済みです。新しく購入し直してください。',flags:MessageFlags.Ephemeral}); return; }
       order.paypayUrl = interaction.fields.getTextInputValue('paypay_url').trim(); order.paypaySubmittedAt = new Date().toISOString();
+      order.state = ORDER_STATES.PAYMENT_REVIEW;
+      order.reservationExpiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
       await saveGuildData(interaction.guild);
       const approveRow = new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払い承認してDM納品').setStyle(ButtonStyle.Success),
       );
-      await sendLog(interaction.guild, `💴 PayPay URL受信\n注文: **${order.id}**\n購入者: <@${order.buyerId}>\nURL（コピー用）:\n\`\`\`${order.paypayUrl}\`\`\``, [], [approveRow]);
+      if (/^https?:\/\//i.test(order.paypayUrl)) approveRow.addComponents(new ButtonBuilder().setLabel('🔗 PayPayを開く').setStyle(ButtonStyle.Link).setURL(order.paypayUrl));
+      await sendLog(interaction.guild, `💴 PayPay URL受信\n注文: **${order.id}**\n購入者: <@${order.buyerId}>\nURL（長押しでコピー）: ${order.paypayUrl}`, [], [approveRow]);
       await interaction.reply({content:'✅ PayPay URLをスタッフへ送信しました。確認後に納品されます。',flags:MessageFlags.Ephemeral}); return;
     }
     if (interaction.customId.startsWith('review_submit_modal:')) {
@@ -2592,7 +2596,7 @@ client.on(Events.InteractionCreate, async interaction => {
       if (action === 'order_start') { if (order.responseStartedAt && order.handledBy !== interaction.user.id) { await interaction.reply({content:`❌ <@${order.handledBy}> が対応中です。`,flags:MessageFlags.Ephemeral}); return; } order.handledBy=interaction.user.id; order.responseStartedAt=new Date().toISOString(); }
       else if (action === 'order_complete') { if (order.handledBy !== interaction.user.id) { await interaction.reply({content:'❌ 対応を開始したスタッフのみ完了できます。',flags:MessageFlags.Ephemeral}); return; } order.responseCompletedAt=new Date().toISOString(); }
       else if (action === 'order_payment') {
-        if (order.state !== ORDER_STATES.WAITING_PAYMENT) { await interaction.reply({ content: '❌ この注文は支払い待ちではありません。', flags: MessageFlags.Ephemeral }); return; }
+        if (![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) { await interaction.reply({ content: '❌ この注文はすでにキャンセルまたは処理済みです。', flags: MessageFlags.Ephemeral }); return; }
         try {
           await deliverOrderToBuyer(guild, order);
           order.state = ORDER_STATES.DELIVERED;
