@@ -311,12 +311,12 @@ function isStaffMember(interaction, data) {
     (data.config.staffRoleId && interaction.member?.roles?.cache?.has(data.config.staffRoleId)));
 }
 
-async function sendLog(guild, content, embeds = []) {
+async function sendLog(guild, content, embeds = [], components = []) {
   const data = getGuildData(guild.id);
   if (!data.config.logChannelId) return;
   try {
     const channel = await guild.channels.fetch(data.config.logChannelId);
-    if (channel) await channel.send({ content, embeds });
+    if (channel) await channel.send({ content, embeds, components });
   } catch (error) {
     console.error('ログ送信失敗:', error.message);
   }
@@ -389,6 +389,30 @@ function buildOrderEmbed(order) {
       { name: '購入日時', value: `<t:${Math.floor(new Date(order.createdAt).getTime() / 1000)}:f>`, inline: true },
       { name: '担当スタッフ', value: order.handledBy ? `<@${order.handledBy}>` : '未対応', inline: true },
     );
+}
+
+async function deliverOrderToBuyer(guild, order) {
+  const buyer = await client.users.fetch(order.buyerId);
+  const reviewRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`open_review_modal:${guild.id}:${order.buyerId}:${encodeURIComponent(order.productName.slice(0, 40))}:${order.id}`)
+      .setLabel('✍️ 実績レビューを書く')
+      .setStyle(ButtonStyle.Success),
+  );
+  await buyer.send({
+    content: `📦 注文 **${order.id}** の納品データです\n\n${order.reservedContent}`,
+    components: [reviewRow],
+  });
+  const data = getGuildData(guild.id);
+  const buyerData = getUserData(data, order.buyerId);
+  buyerData.purchases++;
+  order.purchasedAt = new Date().toISOString();
+  if (data.config.vipRoleId && buyerData.purchases >= (data.config.vipThreshold || 10)) {
+    try {
+      const member = await guild.members.fetch(order.buyerId);
+      await member.roles.add(data.config.vipRoleId);
+    } catch {}
+  }
 }
 
 function getUserData(data, userId) {
@@ -1784,7 +1808,10 @@ client.on(Events.InteractionCreate, async interaction => {
       if (!order || order.buyerId !== interaction.user.id) { await interaction.reply({content:'❌ 注文が見つかりません。',flags:MessageFlags.Ephemeral}); return; }
       order.paypayUrl = interaction.fields.getTextInputValue('paypay_url').trim(); order.paypaySubmittedAt = new Date().toISOString();
       await saveGuildData(interaction.guild);
-      await sendLog(interaction.guild, `💴 PayPay URL受信 | 注文: **${order.id}** | 購入者: <@${order.buyerId}>\n${order.paypayUrl}`);
+      const approveRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払い承認してDM納品').setStyle(ButtonStyle.Success),
+      );
+      await sendLog(interaction.guild, `💴 PayPay URL受信\n注文: **${order.id}**\n購入者: <@${order.buyerId}>\nURL（コピー用）:\n\`\`\`${order.paypayUrl}\`\`\``, [], [approveRow]);
       await interaction.reply({content:'✅ PayPay URLをスタッフへ送信しました。確認後に納品されます。',flags:MessageFlags.Ephemeral}); return;
     }
     if (interaction.customId.startsWith('review_submit_modal:')) {
@@ -2548,22 +2575,34 @@ client.on(Events.InteractionCreate, async interaction => {
       const before = order.state;
       if (action === 'order_start') { if (order.responseStartedAt && order.handledBy !== interaction.user.id) { await interaction.reply({content:`❌ <@${order.handledBy}> が対応中です。`,flags:MessageFlags.Ephemeral}); return; } order.handledBy=interaction.user.id; order.responseStartedAt=new Date().toISOString(); }
       else if (action === 'order_complete') { if (order.handledBy !== interaction.user.id) { await interaction.reply({content:'❌ 対応を開始したスタッフのみ完了できます。',flags:MessageFlags.Ephemeral}); return; } order.responseCompletedAt=new Date().toISOString(); }
-      else if (action === 'order_payment') order.state = ORDER_STATES.PAID;
+      else if (action === 'order_payment') {
+        if (order.state !== ORDER_STATES.WAITING_PAYMENT) { await interaction.reply({ content: '❌ この注文は支払い待ちではありません。', flags: MessageFlags.Ephemeral }); return; }
+        try {
+          await deliverOrderToBuyer(guild, order);
+          order.state = ORDER_STATES.DELIVERED;
+        } catch {
+          await interaction.reply({ content: '❌ DM送信に失敗しました。購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral });
+          return;
+        }
+      }
       else if (action === 'order_cancel') { order.state = ORDER_STATES.CANCELLED; order.cancelledAt=new Date().toISOString(); await returnReservedStock(guild, order); }
       else if (action === 'order_refund') { order.state = ORDER_STATES.REFUNDED; }
       else if (action === 'order_deliver') {
         if (order.state !== ORDER_STATES.PAID) { await interaction.reply({content:'❌ 先に支払い確認を行ってください。', flags: MessageFlags.Ephemeral}); return; }
-        order.state = ORDER_STATES.DELIVERED;
-        let dmSuccess = true;
-        try { const buyer = await client.users.fetch(order.buyerId); const reviewRow = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`open_review_modal:${guild.id}:${order.buyerId}:${encodeURIComponent(order.productName.slice(0,40))}:${order.id}`).setLabel('✍️ 実績レビューを書く').setStyle(ButtonStyle.Success)); await buyer.send({content:`📦 注文 **${order.id}** の納品データです\n\n${order.reservedContent}`,components:[reviewRow]}); } catch { dmSuccess = false; }
-        if (!dmSuccess) { await interaction.reply({content:'⚠️ DM送信に失敗しました。注文は納品済みにせず、購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral}); order.state = ORDER_STATES.PAID; return; }
-        const buyerData=getUserData(data,order.buyerId); buyerData.purchases++; order.purchasedAt=new Date().toISOString();
-        if (data.config.vipRoleId && buyerData.purchases >= (data.config.vipThreshold||10)) { try { const bm=await guild.members.fetch(order.buyerId); await bm.roles.add(data.config.vipRoleId); } catch {} }
+        try { await deliverOrderToBuyer(guild, order); order.state = ORDER_STATES.DELIVERED; }
+        catch { await interaction.reply({content:'⚠️ DM送信に失敗しました。購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral}); return; }
       } else { await interaction.reply({content:'❌ 未対応の操作です。', flags: MessageFlags.Ephemeral}); return; }
       order.handledBy = interaction.user.id; order.updatedAt = new Date().toISOString();
       await saveGuildData(guild);
+      if (action === 'order_payment' && order.channelId && interaction.channelId !== order.channelId) {
+        try {
+          const orderChannel = await guild.channels.fetch(order.channelId);
+          if (orderChannel?.isTextBased()) await orderChannel.send({ content: `✅ 支払い承認・DM納品完了（注文 **${order.id}**）\n購入者は下のボタンから実績レビューを投稿してください。`, embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) });
+        } catch {}
+      }
       await sendLog(guild, `🧾 注文状態変更 | **${order.id}** | ${before} → **${order.state}** | 操作スタッフ: <@${interaction.user.id}> | 時刻: <t:${Math.floor(Date.now()/1000)}:f>`);
-      await interaction.update({ embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) });
+      if (action === 'order_payment' && interaction.channelId !== order.channelId) await interaction.update({ content: `✅ 注文 **${order.id}** を承認し、購入者へDM納品しました。`, embeds: [], components: [] });
+      else await interaction.update({ embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) });
       return;
     }
 
