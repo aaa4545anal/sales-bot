@@ -346,7 +346,9 @@ async function returnReservedStock(guild, order) {
 }
 
 function scheduleOrderExpiry(guild, order) {
-  const delay = Math.max(1000, (order.reservationExpiresAt || Date.now() + RESERVATION_TIMEOUT_MS) - Date.now());
+  const parsedExpiry = order.reservationExpiresAt ? new Date(order.reservationExpiresAt).getTime() : NaN;
+  const expiry = Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + RESERVATION_TIMEOUT_MS;
+  const delay = Math.max(1000, expiry - Date.now());
   setTimeout(async () => {
     const current = getGuildData(guild.id).orders?.[order.id];
     if (!current || current.state !== ORDER_STATES.WAITING_PAYMENT) return;
