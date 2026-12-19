@@ -140,6 +140,18 @@ const PRODUCTS = [
 
 const pick = a => a[Math.floor(Math.random() * a.length)];
 
+// Discord Button customId の100文字制限を超えないようにエンコードする
+function safeEncodeProductForCustomId(text, maxLen = 35) {
+  const s = String(text || '');
+  let out = '';
+  for (const ch of s) {
+    const enc = encodeURIComponent(ch);
+    if (out.length + enc.length > maxLen) break;
+    out += enc;
+  }
+  return out;
+}
+
 let FILES = [];
 try {
   FILES = (await readdir('./images'))
@@ -383,7 +395,10 @@ function buildOrderStaffButtons(order) {
 function buildOrderComponents(order) {
   const components = buildOrderStaffButtons(order);
   if (order.state === ORDER_STATES.DELIVERED || (order.amount === 0 && order.state === ORDER_STATES.PAID)) {
-    const review = new ButtonBuilder().setCustomId(`open_review_modal:${order.guildId}:${order.buyerId}:${encodeURIComponent(order.productName.slice(0, 40))}:${order.id}`).setLabel('✍️ 実績レビューを記入する').setStyle(ButtonStyle.Success);
+    const review = new ButtonBuilder()
+      .setCustomId(`open_review_modal:${order.guildId}:${order.buyerId}::${order.id}`)
+      .setLabel('✍️ 実績レビューを記入する')
+      .setStyle(ButtonStyle.Success);
     components.push(new ActionRowBuilder().addComponents(review));
   }
   return components;
@@ -405,21 +420,23 @@ function buildOrderEmbed(order) {
 async function deliverOrderToBuyer(guild, order) {
   const reviewRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
-      .setCustomId(`open_review_modal:${guild.id}:${order.buyerId}:${encodeURIComponent(order.productName.slice(0, 40))}:${order.id}`)
+      .setCustomId(`open_review_modal:${guild.id}:${order.buyerId}::${order.id}`)
       .setLabel('✍️ 実績レビューを書く')
       .setStyle(ButtonStyle.Success),
   );
+  const content = String(order.reservedContent ?? '');
   try {
     const buyer = await client.users.fetch(order.buyerId);
     await buyer.send({
-      content: `📦 注文 **${order.id}** の納品データです\n\n${order.reservedContent}`,
+      content: `📦 注文 **${order.id}** の納品データです\n\n${content}`.slice(0, 2000),
       components: [reviewRow],
     });
-  } catch {
+  } catch (err) {
+    console.error('DM納品失敗:', err);
     const orderChannel = order.channelId ? await guild.channels.fetch(order.channelId) : null;
     if (!orderChannel?.isTextBased()) throw new Error('DM送信と注文チャンネル納品の両方に失敗しました');
     await orderChannel.send({
-      content: `⚠️ <@${order.buyerId}> さんのDMを受信できないため、この購入チャンネル内で納品します。\n📦 注文 **${order.id}** の納品データです\n\n${order.reservedContent}`,
+      content: `⚠️ <@${order.buyerId}> さんのDMを受信できないため、この購入チャンネル内で納品します。\n📦 注文 **${order.id}** の納品データです\n\n${content}`.slice(0, 2000),
       components: [reviewRow],
     });
     order.deliveryMethod = '注文チャンネル（DM拒否）';
@@ -1000,7 +1017,7 @@ function buildEscrowButtons(guildId, channelId, escrow) {
   } else if (escrow.step === 5) {
     row1.addComponents(
       new ButtonBuilder()
-        .setCustomId(`open_review_modal:${guildId}:${escrow.buyerId}:${encodeURIComponent(escrow.itemName.slice(0, 40))}`)
+        .setCustomId(`open_review_modal:${guildId}:${escrow.buyerId}:${safeEncodeProductForCustomId(escrow.itemName)}`)
         .setLabel('✍️ 実績レビューを記入する（買い手用）')
         .setStyle(ButtonStyle.Success),
       new ButtonBuilder()
@@ -1902,7 +1919,27 @@ client.on(Events.InteractionCreate, async interaction => {
       if (reviewOrder) {
         reviewOrder.reviewSubmittedAt = new Date().toISOString();
         if (reviewOrder.amount === 0 && reviewOrder.state === ORDER_STATES.PAID) {
-          try { const buyer = await client.users.fetch(reviewOrder.buyerId); await buyer.send(`🎁 無料商品「${reviewOrder.productName}」の納品データです\n\n${reviewOrder.reservedContent}`); reviewOrder.state = ORDER_STATES.DELIVERED; reviewOrder.purchasedAt = new Date().toISOString(); } catch (e) { await sendLog(targetGuild, `⚠️ 無料商品の自動納品に失敗 | 注文: ${reviewOrder.id} | ${e.message}`); }
+          const freeContent = String(reviewOrder.reservedContent ?? '');
+          try {
+            const buyer = await client.users.fetch(reviewOrder.buyerId);
+            await buyer.send(`🎁 無料商品「${reviewOrder.productName}」の納品データです\n\n${freeContent}`.slice(0, 2000));
+            reviewOrder.state = ORDER_STATES.DELIVERED;
+            reviewOrder.purchasedAt = new Date().toISOString();
+          } catch (e) {
+            console.error('無料商品DM納品失敗:', e);
+            try {
+              const orderChannel = reviewOrder.channelId ? await targetGuild.channels.fetch(reviewOrder.channelId) : null;
+              if (orderChannel?.isTextBased()) {
+                await orderChannel.send(`⚠️ <@${reviewOrder.buyerId}> さんのDMを受信できないため、こちらに納品します。\n🎁 無料商品「${reviewOrder.productName}」の納品データです\n\n${freeContent}`.slice(0, 2000));
+                reviewOrder.state = ORDER_STATES.DELIVERED;
+                reviewOrder.purchasedAt = new Date().toISOString();
+              } else {
+                await sendLog(targetGuild, `⚠️ 無料商品の自動納品に失敗 | 注文: ${reviewOrder.id} | ${e.message}`);
+              }
+            } catch (e2) {
+              await sendLog(targetGuild, `⚠️ 無料商品の自動納品に失敗 | 注文: ${reviewOrder.id} | ${e2.message}`);
+            }
+          }
         }
         await saveGuildData(targetGuild);
         if (reviewOrder.channelId) setTimeout(async () => { try { const ch=await targetGuild.channels.fetch(reviewOrder.channelId); await ch.delete('実績レビュー投稿完了'); } catch {} }, 5000);
@@ -2154,7 +2191,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
       const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
-          .setCustomId(`open_review_modal:${guild.id}:${interaction.user.id}:${encodeURIComponent(q1.slice(0, 40))}`)
+          .setCustomId(`open_review_modal:${guild.id}:${interaction.user.id}:${safeEncodeProductForCustomId(q1)}`)
           .setLabel('✍️ 実績レビューを記入（購入者用）')
           .setStyle(ButtonStyle.Success),
         new ButtonBuilder()
@@ -2246,8 +2283,9 @@ client.on(Events.InteractionCreate, async interaction => {
       const parts = interaction.customId.split(':');
       const targetGuildId = parts[1];
       const expectedBuyerId = parts[2];
-      const defaultProduct = parts[3] ? decodeURIComponent(parts[3]) : '';
       const reviewOrderId = parts[4] || '';
+      const orderProduct = reviewOrderId ? reviewData.orders?.[reviewOrderId]?.productName || '' : '';
+      const defaultProduct = parts[3] ? decodeURIComponent(parts[3]) : orderProduct;
 
       if (expectedBuyerId && expectedBuyerId !== 'any' && interaction.user.id !== expectedBuyerId) {
         await interaction.reply({
@@ -2619,7 +2657,8 @@ client.on(Events.InteractionCreate, async interaction => {
         try {
           await deliverOrderToBuyer(guild, order);
           order.state = ORDER_STATES.DELIVERED;
-        } catch {
+        } catch (err) {
+          console.error('支払い承認・納品エラー:', err);
           await interaction.reply({ content: '❌ DM送信に失敗しました。購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral });
           return;
         }
@@ -2629,7 +2668,7 @@ client.on(Events.InteractionCreate, async interaction => {
       else if (action === 'order_deliver') {
         if (order.state !== ORDER_STATES.PAID) { await interaction.reply({content:'❌ 先に支払い確認を行ってください。', flags: MessageFlags.Ephemeral}); return; }
         try { await deliverOrderToBuyer(guild, order); order.state = ORDER_STATES.DELIVERED; }
-        catch { await interaction.reply({content:'⚠️ DM送信に失敗しました。購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral}); return; }
+        catch (err) { console.error('手動納品エラー:', err); await interaction.reply({content:'⚠️ DM送信に失敗しました。購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral}); return; }
       } else { await interaction.reply({content:'❌ 未対応の操作です。', flags: MessageFlags.Ephemeral}); return; }
       order.handledBy = interaction.user.id; order.updatedAt = new Date().toISOString();
       await saveGuildData(guild);
@@ -2670,7 +2709,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
       const reviewBtnRow = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
-          .setCustomId(`open_review_modal:${guild.id}:${buyerId}:${encodeURIComponent(item.name.slice(0, 40))}`)
+          .setCustomId(`open_review_modal:${guild.id}:${buyerId}:${safeEncodeProductForCustomId(item.name)}`)
           .setLabel('✍️ 実績レビューを記入する')
           .setStyle(ButtonStyle.Success)
       );
@@ -2690,8 +2729,9 @@ client.on(Events.InteractionCreate, async interaction => {
           .setFooter({ text: '大切に保管してください' });
 
         await buyerUser.send({ embeds: [dmEmbed], components: [reviewBtnRow] });
-        await buyerUser.send(deliveredContent);
-      } catch {
+        await buyerUser.send(String(deliveredContent ?? '').slice(0, 2000));
+      } catch (err) {
+        console.error('旧自販機承認DM送信失敗:', err);
         dmSuccess = false;
       }
 
