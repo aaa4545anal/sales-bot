@@ -332,6 +332,23 @@ function isStaffMember(interaction, data) {
     (data.config.staffRoleId && interaction.member?.roles?.cache?.has(data.config.staffRoleId)));
 }
 
+function canCloseTicket(interaction, data) {
+  if (isStaffMember(interaction, data)) return true;
+  const ch = interaction.channel;
+  if (!ch) return false;
+  const userId = interaction.user.id;
+  // 仲介チケット（買い手・売り手）
+  const escrow = data.escrows?.[ch.id];
+  if (escrow && (escrow.buyerId === userId || escrow.sellerId === userId)) return true;
+  // 自販機購入チケット（注文データから判定）
+  const orderByChannel = Object.values(data.orders || {}).find(o => o.channelId === ch.id);
+  if (orderByChannel && orderByChannel.buyerId === userId) return true;
+  // 販売・買取・質問・自販機の topic 末尾（:userId）から判定
+  const topic = ch.topic || '';
+  if (topic.endsWith(`:${userId}`)) return true;
+  return false;
+}
+
 async function sendLog(guild, content, embeds = [], components = []) {
   const data = getGuildData(guild.id);
   if (!data.config.logChannelId) return;
@@ -393,8 +410,24 @@ function buildOrderStaffButtons(order) {
 }
 
 function buildOrderComponents(order) {
+  // 無料商品（0円）は「実績記入」と「チケットを削除」の2ボタンだけにする
+  if (Number(order.amount) === 0) {
+    return [
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`open_review_modal:${order.guildId}:${order.buyerId}::${order.id}`)
+          .setLabel('✍️ 実績レビューを記入する')
+          .setStyle(ButtonStyle.Success),
+        new ButtonBuilder()
+          .setCustomId('ticket_close_btn')
+          .setLabel('🗑️ チケットを削除')
+          .setStyle(ButtonStyle.Danger),
+      ),
+    ];
+  }
+
   const components = buildOrderStaffButtons(order);
-  if (order.state === ORDER_STATES.DELIVERED || (order.amount === 0 && order.state === ORDER_STATES.PAID)) {
+  if (order.state === ORDER_STATES.DELIVERED) {
     const review = new ButtonBuilder()
       .setCustomId(`open_review_modal:${order.guildId}:${order.buyerId}::${order.id}`)
       .setLabel('✍️ 実績レビューを記入する')
@@ -1030,7 +1063,7 @@ function buildEscrowButtons(guildId, channelId, escrow) {
   row1.addComponents(
     new ButtonBuilder()
       .setCustomId('ticket_close_btn')
-      .setLabel('🔒 閉じる（ログ保存）')
+      .setLabel('🗑️ チケットを削除')
       .setStyle(ButtonStyle.Danger)
   );
 
@@ -1806,13 +1839,16 @@ client.on(Events.InteractionCreate, async interaction => {
       order.channelId = ch.id;
       await saveGuildData(guild);
 
+      const isFree = Number(order.amount) === 0;
       const embed = new EmbedBuilder()
         .setColor(0x2ECC71)
-        .setTitle(`🛒 ${machine.name} — お支払い手続き`)
+        .setTitle(isFree ? `🎁 ${machine.name} — 無料受け取り` : `🛒 ${machine.name} — お支払い手続き`)
         .setDescription(
-          `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
-          `注文番号 **${orderId}** を発行しました。支払い確認後、スタッフが納品します。\n` +
-          `支払い確認期限: <t:${Math.floor(new Date(order.reservationExpiresAt).getTime() / 1000)}:R>`
+          isFree
+            ? `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n下の **「✍️ 実績レビューを記入する」** を投稿するとDMに商品が届きます。`
+            : `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
+              `注文番号 **${orderId}** を発行しました。支払い確認後、スタッフが納品します。\n` +
+              `支払い確認期限: <t:${Math.floor(new Date(order.reservationExpiresAt).getTime() / 1000)}:R>`
         )
         .addFields(
           { name: '自販機', value: machine.name, inline: true },
@@ -1829,10 +1865,10 @@ client.on(Events.InteractionCreate, async interaction => {
         orderComponents.unshift(new ActionRowBuilder().addComponents(
           new ButtonBuilder().setCustomId(`order_payment_url:${orderId}`).setLabel('💴 PayPay URLを送る（購入者）').setStyle(ButtonStyle.Primary),
         ));
+        orderComponents.push(new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger)
+        ));
       }
-      orderComponents.push(new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🔒 閉じる').setStyle(ButtonStyle.Secondary)
-      ));
 
       const staffPing = data.config.staffRoleId ? `<@&${data.config.staffRoleId}>` : '';
       await ch.send({ content: `${staffPing} <@${interaction.user.id}>`, embeds: [embed], components: orderComponents });
@@ -2018,6 +2054,7 @@ client.on(Events.InteractionCreate, async interaction => {
       const createOptions = {
         name: `仲介-${interaction.user.username}`.slice(0, 30),
         type: ChannelType.GuildText,
+        topic: `escrow:${interaction.user.id}`,
         permissionOverwrites: overwrites,
       };
       if (catId && catId !== 'none' && guild.channels.cache.has(catId)) {
@@ -2172,6 +2209,7 @@ client.on(Events.InteractionCreate, async interaction => {
       const createOptions = {
         name: `${prefix}-${interaction.user.username}`.slice(0, 30),
         type: ChannelType.GuildText,
+        topic: `ticket:${type}:${interaction.user.id}`,
         permissionOverwrites: overwrites,
       };
       if (catId && catId !== 'none' && guild.channels.cache.has(catId)) {
@@ -2192,7 +2230,7 @@ client.on(Events.InteractionCreate, async interaction => {
       const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
           .setCustomId(`open_review_modal:${guild.id}:${interaction.user.id}:${safeEncodeProductForCustomId(q1)}`)
-          .setLabel('✍️ 実績レビューを記入（購入者用）')
+          .setLabel('✍️ 実績レビューを記入する')
           .setStyle(ButtonStyle.Success),
         new ButtonBuilder()
           .setCustomId(`ticket_complete_role_${interaction.user.id}`)
@@ -2200,7 +2238,7 @@ client.on(Events.InteractionCreate, async interaction => {
           .setStyle(ButtonStyle.Primary),
         new ButtonBuilder()
           .setCustomId('ticket_close_btn')
-          .setLabel('🔒 閉じる（ログ保存）')
+          .setLabel('🗑️ チケットを削除')
           .setStyle(ButtonStyle.Danger)
       );
 
@@ -2780,12 +2818,12 @@ client.on(Events.InteractionCreate, async interaction => {
     if (interaction.customId === 'ticket_close_btn' || interaction.customId === 'channel_delete_btn') {
       const targetChannel = interaction.channel;
       if (!targetChannel) return;
-      if (!isStaffMember(interaction, data)) {
-        await interaction.reply({ content: '❌ チャンネル削除はスタッフのみ実行できます。', flags: MessageFlags.Ephemeral });
+      if (!canCloseTicket(interaction, data)) {
+        await interaction.reply({ content: '❌ チケットを削除できるのは作成者本人またはスタッフのみです。', flags: MessageFlags.Ephemeral });
         return;
       }
 
-      await interaction.reply({ content: '🔒 5秒後にチケットを閉じて履歴ログを保存します...' });
+      await interaction.reply({ content: '🗑️ 5秒後にチケットを削除して履歴ログを保存します...' });
 
       try {
         if (data.escrows && data.escrows[targetChannel.id]) {
