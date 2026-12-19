@@ -395,10 +395,7 @@ function buildOrderStaffButtons(order) {
   if (!order.responseStartedAt && ![ORDER_STATES.DELIVERED, ORDER_STATES.CANCELLED, ORDER_STATES.REFUNDED].includes(order.state)) rows.push(new ButtonBuilder().setCustomId(`order_start:${order.id}`).setLabel('🙋 対応を開始').setStyle(ButtonStyle.Secondary));
   if (order.responseStartedAt && !order.responseCompletedAt) rows.push(new ButtonBuilder().setCustomId(`order_complete:${order.id}`).setLabel('✅ 対応完了').setStyle(ButtonStyle.Secondary));
   if ([ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) {
-    rows.push(new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払い確認').setStyle(ButtonStyle.Success));
-  }
-  if (order.state === ORDER_STATES.PAID && Number(order.amount) > 0) {
-    rows.push(new ButtonBuilder().setCustomId(`order_deliver:${order.id}`).setLabel('📦 商品納品').setStyle(ButtonStyle.Primary));
+    rows.push(new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払いを認証').setStyle(ButtonStyle.Success));
   }
   if (![ORDER_STATES.DELIVERED, ORDER_STATES.CANCELLED, ORDER_STATES.REFUNDED].includes(order.state)) {
     rows.push(new ButtonBuilder().setCustomId(`order_cancel:${order.id}`).setLabel('キャンセル').setStyle(ButtonStyle.Danger));
@@ -427,6 +424,20 @@ function buildOrderComponents(order) {
   }
 
   const components = buildOrderStaffButtons(order);
+
+  // ② 認証済み（支払い済み）のときに購入者用の「商品を受け取る」ボタンを出す
+  if (order.state === ORDER_STATES.PAID) {
+    components.unshift(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`order_receive:${order.id}`)
+          .setLabel('📦 商品を受け取る（購入者）')
+          .setStyle(ButtonStyle.Success),
+      ),
+    );
+  }
+
+  // ③ 受け取り完了（納品済み）のときに「実績レビューを記入する」ボタンを出す
   if (order.state === ORDER_STATES.DELIVERED) {
     const review = new ButtonBuilder()
       .setCustomId(`open_review_modal:${order.guildId}:${order.buyerId}::${order.id}`)
@@ -434,6 +445,7 @@ function buildOrderComponents(order) {
       .setStyle(ButtonStyle.Success);
     components.push(new ActionRowBuilder().addComponents(review));
   }
+
   return components;
 }
 
@@ -1847,7 +1859,8 @@ client.on(Events.InteractionCreate, async interaction => {
           isFree
             ? `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n下の **「✍️ 実績レビューを記入する」** を投稿するとDMに商品が届きます。`
             : `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
-              `注文番号 **${orderId}** を発行しました。支払い確認後、スタッフが納品します。\n` +
+              `注文番号 **${orderId}** を発行しました。\n` +
+              `① PayPay URLを送信 → ② スタッフが認証 → ③ 「📦 商品を受け取る」 → ④ 実績レビュー記入\n` +
               `支払い確認期限: <t:${Math.floor(new Date(order.reservationExpiresAt).getTime() / 1000)}:R>`
         )
         .addFields(
@@ -1887,17 +1900,17 @@ client.on(Events.InteractionCreate, async interaction => {
       order.reservationExpiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
       await saveGuildData(interaction.guild);
       const approveRow = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払い承認してDM納品').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払いを認証').setStyle(ButtonStyle.Success),
       );
       if (/^https?:\/\//i.test(order.paypayUrl)) approveRow.addComponents(new ButtonBuilder().setLabel('🔗 PayPayを開く').setStyle(ButtonStyle.Link).setURL(order.paypayUrl));
       await sendLog(interaction.guild, `💴 PayPay URL受信\n注文: **${order.id}**\n購入者: <@${order.buyerId}>\nURL（長押しでコピー）: ${order.paypayUrl}`, [], [approveRow]);
       if (order.channelId) {
         try {
           const orderChannel = await interaction.guild.channels.fetch(order.channelId);
-          if (orderChannel?.isTextBased()) await orderChannel.send({ content: '⏳ PayPay URLを受信しました。スタッフの支払い確認を待っています。', embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) });
+          if (orderChannel?.isTextBased()) await orderChannel.send({ content: '⏳ PayPay URLを受信しました。スタッフの支払い認証をお待ちください。', embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) });
         } catch {}
       }
-      await interaction.reply({content:'✅ PayPay URLをスタッフへ送信しました。確認後に納品されます。',flags:MessageFlags.Ephemeral}); return;
+      await interaction.reply({content:'✅ PayPay URLをスタッフへ送信しました。認証後に商品を受け取れるようになります。',flags:MessageFlags.Ephemeral}); return;
     }
     if (interaction.customId.startsWith('review_submit_modal:')) {
       const reviewParts = interaction.customId.split(':');
@@ -2681,6 +2694,52 @@ client.on(Events.InteractionCreate, async interaction => {
       await interaction.showModal(modal); return;
     }
 
+    if (interaction.customId.startsWith('order_receive:')) {
+      const orderId = interaction.customId.split(':')[1];
+      const order = data.orders[orderId];
+      if (!order) {
+        await interaction.reply({ content: '❌ 注文データが見つかりません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (order.buyerId !== interaction.user.id && !isStaffMember(interaction, data)) {
+        await interaction.reply({ content: '❌ このボタンは購入した本人またはスタッフのみ押せます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (order.state !== ORDER_STATES.PAID) {
+        await interaction.reply({
+          content: order.state === ORDER_STATES.DELIVERED
+            ? 'ℹ️ この商品はすでに受け取り済みです。'
+            : '⚠️ まだ支払いの認証が完了していません。スタッフの認証をお待ちください。',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      try {
+        await deliverOrderToBuyer(guild, order);
+        order.state = ORDER_STATES.DELIVERED;
+        order.updatedAt = new Date().toISOString();
+        await saveGuildData(guild);
+      } catch (err) {
+        console.error('商品受け取り・納品エラー:', err);
+        await interaction.reply({ content: '❌ 商品の送信に失敗しました。DM設定またはスタッフへご確認ください。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      await sendLog(guild, `📦 商品受け取り完了 | **${order.id}** | 購入者: <@${order.buyerId}> | 時刻: <t:${Math.floor(Date.now() / 1000)}:f>`);
+      await interaction.update({
+        content: `✅ <@${order.buyerId}> さんの商品受け取りが完了しました！下のボタンから **実績レビューの記入** をお願いします。`,
+        embeds: [buildOrderEmbed(order)],
+        components: [
+          ...buildOrderComponents(order),
+          new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger)
+          ),
+        ],
+      });
+      return;
+    }
+
     if (interaction.customId.startsWith('order_')) {
       if (!isStaffMember(interaction, data)) { await interaction.reply({content:'❌ スタッフ専用です。', flags: MessageFlags.Ephemeral}); return; }
       const [action, orderId] = interaction.customId.split(':');
@@ -2691,20 +2750,13 @@ client.on(Events.InteractionCreate, async interaction => {
       if (action === 'order_start') { if (order.responseStartedAt && order.handledBy !== interaction.user.id) { await interaction.reply({content:`❌ <@${order.handledBy}> が対応中です。`,flags:MessageFlags.Ephemeral}); return; } order.handledBy=interaction.user.id; order.responseStartedAt=new Date().toISOString(); }
       else if (action === 'order_complete') { if (order.handledBy !== interaction.user.id) { await interaction.reply({content:'❌ 対応を開始したスタッフのみ完了できます。',flags:MessageFlags.Ephemeral}); return; } order.responseCompletedAt=new Date().toISOString(); }
       else if (action === 'order_payment') {
-        if (![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) { await interaction.reply({ content: '❌ この注文はすでにキャンセルまたは処理済みです。', flags: MessageFlags.Ephemeral }); return; }
-        try {
-          await deliverOrderToBuyer(guild, order);
-          order.state = ORDER_STATES.DELIVERED;
-        } catch (err) {
-          console.error('支払い承認・納品エラー:', err);
-          await interaction.reply({ content: '❌ DM送信に失敗しました。購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral });
-          return;
-        }
+        if (![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) { await interaction.reply({ content: '❌ この注文はすでに認証済み・キャンセル・処理済みです。', flags: MessageFlags.Ephemeral }); return; }
+        order.state = ORDER_STATES.PAID;
       }
       else if (action === 'order_cancel') { order.state = ORDER_STATES.CANCELLED; order.cancelledAt=new Date().toISOString(); await returnReservedStock(guild, order); }
       else if (action === 'order_refund') { order.state = ORDER_STATES.REFUNDED; }
       else if (action === 'order_deliver') {
-        if (order.state !== ORDER_STATES.PAID) { await interaction.reply({content:'❌ 先に支払い確認を行ってください。', flags: MessageFlags.Ephemeral}); return; }
+        if (order.state !== ORDER_STATES.PAID) { await interaction.reply({content:'❌ 先に支払いの認証を行ってください。', flags: MessageFlags.Ephemeral}); return; }
         try { await deliverOrderToBuyer(guild, order); order.state = ORDER_STATES.DELIVERED; }
         catch (err) { console.error('手動納品エラー:', err); await interaction.reply({content:'⚠️ DM送信に失敗しました。購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral}); return; }
       } else { await interaction.reply({content:'❌ 未対応の操作です。', flags: MessageFlags.Ephemeral}); return; }
@@ -2713,11 +2765,22 @@ client.on(Events.InteractionCreate, async interaction => {
       if (action === 'order_payment' && order.channelId && interaction.channelId !== order.channelId) {
         try {
           const orderChannel = await guild.channels.fetch(order.channelId);
-          if (orderChannel?.isTextBased()) await orderChannel.send({ content: `✅ 支払い承認・DM納品完了（注文 **${order.id}**）\n購入者は下のボタンから実績レビューを投稿してください。`, embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) });
+          if (orderChannel?.isTextBased()) {
+            await orderChannel.send({
+              content: `✅ <@${order.buyerId}> お支払いの認証が完了しました！\n下の **「📦 商品を受け取る（購入者）」** ボタンを押して商品を受け取ってください。`,
+              embeds: [buildOrderEmbed(order)],
+              components: [
+                ...buildOrderComponents(order),
+                new ActionRowBuilder().addComponents(
+                  new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger)
+                ),
+              ],
+            });
+          }
         } catch {}
       }
       await sendLog(guild, `🧾 注文状態変更 | **${order.id}** | ${before} → **${order.state}** | 操作スタッフ: <@${interaction.user.id}> | 時刻: <t:${Math.floor(Date.now()/1000)}:f>`);
-      if (action === 'order_payment' && interaction.channelId !== order.channelId) await interaction.update({ content: `✅ 注文 **${order.id}** を承認し、購入者へDM納品しました。`, embeds: [], components: [] });
+      if (action === 'order_payment' && interaction.channelId !== order.channelId) await interaction.update({ content: `✅ 注文 **${order.id}** の支払いを認証しました（購入者の「商品を受け取る」待ち）。`, embeds: [], components: [] });
       else await interaction.update({ embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) });
       return;
     }
