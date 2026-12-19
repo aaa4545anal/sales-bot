@@ -408,7 +408,7 @@ function buildOrderStaffButtons(order) {
 }
 
 function buildOrderComponents(order) {
-  // 無料商品（0円）は「実績記入」と「チケットを削除」の2ボタンだけにする
+  // 無料商品（0円 / クーポンで0円）は「実績記入」と「チケットを削除」の2ボタンだけにする
   if (Number(order.amount) === 0) {
     return [
       new ActionRowBuilder().addComponents(
@@ -450,13 +450,34 @@ function buildOrderComponents(order) {
   return components;
 }
 
+function buildOrderBuyerRow(order) {
+  const buttons = [
+    new ButtonBuilder()
+      .setCustomId(`order_payment_url:${order.id}`)
+      .setLabel('💴 PayPay URLを送る（購入者）')
+      .setStyle(ButtonStyle.Primary),
+  ];
+  if (order.state === ORDER_STATES.WAITING_PAYMENT && !order.couponCode) {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(`order_coupon_btn:${order.id}`)
+        .setLabel('🎟️ クーポンを適用')
+        .setStyle(ButtonStyle.Secondary),
+    );
+  }
+  return new ActionRowBuilder().addComponents(buttons);
+}
+
 function buildOrderEmbed(order) {
+  const priceValue = order.couponCode
+    ? `**${Number(order.amount).toLocaleString('ja-JP')}円**（\`${order.couponCode}\` で -${Number(order.discount || 0).toLocaleString('ja-JP')}円）`
+    : `${Number(order.amount).toLocaleString('ja-JP')}円`;
   return new EmbedBuilder().setColor(order.state === ORDER_STATES.DELIVERED ? 0x2ECC71 : 0xF1C40F)
     .setTitle(`🧾 注文 ${order.id}`)
     .addFields(
       { name: '購入者', value: `<@${order.buyerId}>`, inline: true },
       { name: '商品', value: order.productName, inline: true },
-      { name: '金額', value: `${Number(order.amount).toLocaleString('ja-JP')}円`, inline: true },
+      { name: '金額', value: priceValue, inline: true },
       { name: '状態', value: order.state, inline: true },
       { name: '購入日時', value: `<t:${Math.floor(new Date(order.createdAt).getTime() / 1000)}:f>`, inline: true },
       { name: '担当スタッフ', value: order.handledBy ? `<@${order.handledBy}>` : '未対応', inline: true },
@@ -520,12 +541,80 @@ function productInfo(item) {
 }
 function applyCoupon(data, userId, code, amount) {
   if (!code) return { amount, coupon: null };
-  const coupon = data.coupons[String(code).toUpperCase()];
+  const normalized = String(code).trim().toUpperCase();
+  const coupon = data.coupons[normalized];
   const user = getUserData(data, userId);
-  if (!coupon || !coupon.enabled || (coupon.expiresAt && Date.now() > new Date(coupon.expiresAt).getTime()) || coupon.usedCount >= coupon.maxUses || (user.couponUses[code] || 0) >= coupon.perUserLimit) return { amount, coupon: null };
+  if (!coupon || !coupon.enabled || (coupon.expiresAt && Date.now() > new Date(coupon.expiresAt).getTime()) || coupon.usedCount >= coupon.maxUses || (user.couponUses[normalized] || 0) >= coupon.perUserLimit) return { amount, coupon: null };
   const discount = coupon.type === 'rate' ? Math.floor(amount * coupon.value / 100) : Math.min(amount, coupon.value);
   return { amount: Math.max(0, amount - discount), coupon };
 }
+
+async function applyOrderCoupon(guild, order, userId, rawCode) {
+  const data = getGuildData(guild.id);
+  if (!order || order.buyerId !== userId) {
+    return { ok: false, error: '❌ この注文の購入者だけがクーポンを適用できます。' };
+  }
+  if (order.state !== ORDER_STATES.WAITING_PAYMENT) {
+    return { ok: false, error: '❌ この注文は支払い待ちではないためクーポンを適用できません。' };
+  }
+  if (order.couponCode) {
+    return { ok: false, error: `⚠️ この注文にはすでにクーポン「**${order.couponCode}**」が適用されています。` };
+  }
+
+  const code = String(rawCode || '').trim().toUpperCase();
+  const coupon = data.coupons[code];
+  const user = getUserData(data, userId);
+  if (!coupon) {
+    return { ok: false, error: `❌ クーポンコード「**${code || '(空欄)'}**」は見つかりませんでした。` };
+  }
+  if (!coupon.enabled) {
+    return { ok: false, error: '❌ このクーポンは現在停止されています。' };
+  }
+  if (coupon.expiresAt && Date.now() > new Date(coupon.expiresAt).getTime()) {
+    return { ok: false, error: '❌ このクーポンは有効期限が切れています。' };
+  }
+  if (coupon.usedCount >= coupon.maxUses) {
+    return { ok: false, error: '❌ このクーポンは使用回数の上限に達しています。' };
+  }
+  if ((user.couponUses[code] || 0) >= coupon.perUserLimit) {
+    return { ok: false, error: '❌ このクーポンはあなたの使用回数上限に達しています。' };
+  }
+
+  const beforeAmount = Number(order.amount);
+  const discount = coupon.type === 'rate'
+    ? Math.floor(beforeAmount * coupon.value / 100)
+    : Math.min(beforeAmount, coupon.value);
+
+  order.originalAmount = order.originalAmount ?? beforeAmount;
+  order.discount = (Number(order.discount) || 0) + discount;
+  order.couponCode = code;
+  order.amount = Math.max(0, beforeAmount - discount);
+  order.updatedAt = new Date().toISOString();
+  coupon.usedCount = (Number(coupon.usedCount) || 0) + 1;
+  user.couponUses[code] = (user.couponUses[code] || 0) + 1;
+
+  let freeDelivered = false;
+  if (Number(order.amount) === 0) {
+    order.state = ORDER_STATES.PAID;
+    try {
+      await deliverOrderToBuyer(guild, order);
+      order.state = ORDER_STATES.DELIVERED;
+      order.updatedAt = new Date().toISOString();
+      freeDelivered = true;
+    } catch (err) {
+      console.error('クーポン0円即時納品エラー:', err);
+    }
+  }
+
+  await saveGuildData(guild);
+  await sendLog(
+    guild,
+    `🎟️ クーポン適用 | **${order.id}** | 購入者: <@${userId}> | コード: **${code}** | ${beforeAmount.toLocaleString('ja-JP')}円 → **${order.amount.toLocaleString('ja-JP')}円**（-${discount.toLocaleString('ja-JP')}円）${Number(order.amount) === 0 ? ' [0円即納品]' : ''}`
+  );
+
+  return { ok: true, code, beforeAmount, discount, freeDelivered };
+}
+
 function buildFaqEmbed(data) {
   return new EmbedBuilder().setColor(0x5865F2).setTitle('❓ FAQ').addFields(
     { name: '支払い方法', value: data.config.faq.payment || '未設定' },
@@ -1425,7 +1514,53 @@ client.on(Events.InteractionCreate, async interaction => {
     if (cmd === 'ブラックリスト解除') { const u=interaction.options.getUser('ユーザー'); delete data.blacklist[u.id]; await saveGuildData(guild); await interaction.reply({content:`✅ <@${u.id}> の制限を解除しました。`,flags:MessageFlags.Ephemeral}); return; }
     if (cmd === 'ブラックリスト確認') { const text=Object.values(data.blacklist).map(b=>`<@${b.userId}>: ${b.reason} / <t:${Math.floor(new Date(b.addedAt).getTime()/1000)}:f>`).join('\n')||'なし'; await interaction.reply({content:text,flags:MessageFlags.Ephemeral}); return; }
 
-    if (cmd === 'クーポン適用') { const order=data.orders[interaction.options.getString('注文番号')]; if(!order||order.buyerId!==interaction.user.id||order.state!==ORDER_STATES.WAITING_PAYMENT){await interaction.reply({content:'❌ 対象注文が見つからないか、適用できない状態です。',flags:MessageFlags.Ephemeral});return;} const code=interaction.options.getString('コード').toUpperCase(), c=data.coupons[code], u=getUserData(data,interaction.user.id); if(!c||!c.enabled||(c.expiresAt&&Date.now()>new Date(c.expiresAt).getTime())||c.usedCount>=c.maxUses||(u.couponUses[code]||0)>=c.perUserLimit){await interaction.reply({content:'❌ 使用できないクーポンです。',flags:MessageFlags.Ephemeral});return;} const discount=c.type==='rate'?Math.floor(order.amount*c.value/100):Math.min(order.amount,c.value); order.discount=discount; order.couponCode=code; order.amount=Math.max(0,order.amount-discount); c.usedCount++; u.couponUses[code]=(u.couponUses[code]||0)+1; await saveGuildData(guild); await interaction.reply({content:`✅ ${code} を適用しました。割引: ${discount.toLocaleString('ja-JP')}円 / 支払額: ${order.amount.toLocaleString('ja-JP')}円`,flags:MessageFlags.Ephemeral}); return; }
+    if (cmd === 'クーポン適用') {
+      const order = data.orders[interaction.options.getString('注文番号')];
+      if (!order) {
+        await interaction.reply({ content: '❌ 対象注文が見つかりません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await applyOrderCoupon(guild, order, interaction.user.id, interaction.options.getString('コード'));
+      if (!result.ok) {
+        await interaction.editReply({ content: result.error });
+        return;
+      }
+      if (order.channelId) {
+        try {
+          const orderChannel = await guild.channels.fetch(order.channelId);
+          if (orderChannel?.isTextBased()) {
+            if (Number(order.amount) === 0) {
+              await orderChannel.send({
+                content: result.freeDelivered
+                  ? `🎁 <@${order.buyerId}> クーポン **${result.code}** で **0円** になったため、先に商品をDM（受信できない場合はこのチャンネル）へお届けしました！`
+                  : `🎁 <@${order.buyerId}> クーポン **${result.code}** で **0円** になりましたが、自動送信に失敗しました。スタッフにお問い合わせください。`,
+                embeds: [buildOrderEmbed(order)],
+                components: buildOrderComponents(order),
+              });
+            } else {
+              await orderChannel.send({
+                content: `🎟️ <@${order.buyerId}> クーポン **${result.code}** が適用されました！（${result.beforeAmount.toLocaleString('ja-JP')}円 → **${order.amount.toLocaleString('ja-JP')}円**）`,
+                embeds: [buildOrderEmbed(order)],
+                components: [
+                  buildOrderBuyerRow(order),
+                  ...buildOrderComponents(order),
+                  new ActionRowBuilder().addComponents(
+                    new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger)
+                  ),
+                ],
+              });
+            }
+          }
+        } catch {}
+      }
+      await interaction.editReply({
+        content: Number(order.amount) === 0
+          ? `✅ クーポン **${result.code}** を適用しました！割引: ${result.discount.toLocaleString('ja-JP')}円 / 支払額: **0円**${result.freeDelivered ? '\n📦 そのまま商品をDM（またはチケット内）へお届けしました！' : '\n⚠️ 自動送信に失敗したため、スタッフにお問い合わせください。'}`
+          : `✅ クーポン **${result.code}** を適用しました！割引: ${result.discount.toLocaleString('ja-JP')}円 / 支払額: **${order.amount.toLocaleString('ja-JP')}円**`,
+      });
+      return;
+    }
 
     if (cmd === '初期設定') {
       const staff = interaction.options.getRole('スタッフロール');
@@ -1905,7 +2040,7 @@ client.on(Events.InteractionCreate, async interaction => {
                 : `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n⚠️ 商品の自動送信に失敗しました。スタッフにお問い合わせください。`)
             : `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
               `注文番号 **${orderId}** を発行しました。\n` +
-              `① PayPay URLを送信 → ② スタッフが認証 → ③ 「📦 商品を受け取る」 → ④ 実績レビュー記入\n` +
+              `① クーポンがあれば適用 → ② PayPay URLを送信 → ③ スタッフが認証 → ④ 「📦 商品を受け取る」 → ⑤ 実績レビュー記入\n` +
               `支払い確認期限: <t:${Math.floor(new Date(order.reservationExpiresAt).getTime() / 1000)}:R>`
         )
         .addFields(
@@ -1920,9 +2055,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
       const orderComponents = buildOrderComponents(order);
       if (!isFree) {
-        orderComponents.unshift(new ActionRowBuilder().addComponents(
-          new ButtonBuilder().setCustomId(`order_payment_url:${orderId}`).setLabel('💴 PayPay URLを送る（購入者）').setStyle(ButtonStyle.Primary),
-        ));
+        orderComponents.unshift(buildOrderBuyerRow(order));
         orderComponents.push(new ActionRowBuilder().addComponents(
           new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger)
         ));
@@ -1936,6 +2069,69 @@ client.on(Events.InteractionCreate, async interaction => {
   }
 
   if (interaction.isModalSubmit()) {
+    if (interaction.customId.startsWith('order_coupon_modal:')) {
+      const orderId = interaction.customId.split(':')[1];
+      const order = getGuildData(interaction.guild?.id || '').orders?.[orderId];
+      if (!order) {
+        await interaction.reply({ content: '❌ 注文データが見つかりません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const rawCode = interaction.fields.getTextInputValue('coupon_code');
+      const result = await applyOrderCoupon(interaction.guild, order, interaction.user.id, rawCode);
+      if (!result.ok) {
+        await interaction.editReply({ content: result.error });
+        return;
+      }
+
+      const isNowFree = Number(order.amount) === 0;
+      const updatedEmbed = isNowFree
+        ? new EmbedBuilder()
+            .setColor(0x2ECC71)
+            .setTitle('🎁 クーポン適用 — 無料受け取り')
+            .setDescription(
+              result.freeDelivered
+                ? `<@${order.buyerId}> さん、クーポン **${result.code}** の適用で **0円** になりました！\n📦 **そのまま商品をDM（受信できない場合はこのチャンネル）へお届けしました。**\nよければ下の **「✍️ 実績レビューを記入する」** から感想をご記入ください。`
+                : `<@${order.buyerId}> さん、クーポン **${result.code}** の適用で **0円** になりました！\n⚠️ 商品の自動送信に失敗しました。スタッフにお問い合わせください。`
+            )
+            .addFields(
+              { name: '注文番号', value: order.id, inline: true },
+              { name: '商品', value: order.productName, inline: true },
+              { name: '金額', value: `**0円**（\`${result.code}\` で -${result.discount.toLocaleString('ja-JP')}円）`, inline: true },
+              { name: '注文状態', value: order.state, inline: true },
+            )
+        : buildOrderEmbed(order);
+
+      const updatedComponents = isNowFree
+        ? buildOrderComponents(order)
+        : [
+            buildOrderBuyerRow(order),
+            ...buildOrderComponents(order),
+            new ActionRowBuilder().addComponents(
+              new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger)
+            ),
+          ];
+
+      if (interaction.message) {
+        try {
+          await interaction.message.edit({ embeds: [updatedEmbed], components: updatedComponents });
+        } catch {}
+      } else if (order.channelId) {
+        try {
+          const ch = await interaction.guild.channels.fetch(order.channelId);
+          if (ch?.isTextBased()) await ch.send({ embeds: [updatedEmbed], components: updatedComponents });
+        } catch {}
+      }
+
+      await interaction.editReply({
+        content: isNowFree
+          ? `✅ クーポン **${result.code}** を適用しました！（${result.beforeAmount.toLocaleString('ja-JP')}円 → **0円**）${result.freeDelivered ? '\n📦 そのまま商品をDM（またはチケット内）へお届けしました！' : '\n⚠️ 自動送信に失敗したため、スタッフにお問い合わせください。'}`
+          : `✅ クーポン **${result.code}** を適用しました！（${result.beforeAmount.toLocaleString('ja-JP')}円 → **${order.amount.toLocaleString('ja-JP')}円** / -${result.discount.toLocaleString('ja-JP')}円）\nそのまま「💴 PayPay URLを送る（購入者）」へ進んでください。`,
+      });
+      return;
+    }
+
     if (interaction.customId.startsWith('order_paypay_modal:')) {
       const orderId = interaction.customId.split(':')[1]; const order = getGuildData(interaction.guild?.id || '').orders?.[orderId];
       if (!order || order.buyerId !== interaction.user.id) { await interaction.reply({content:'❌ 注文が見つかりません。',flags:MessageFlags.Ephemeral}); return; }
@@ -1948,7 +2144,7 @@ client.on(Events.InteractionCreate, async interaction => {
         new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払いを認証').setStyle(ButtonStyle.Success),
       );
       if (/^https?:\/\//i.test(order.paypayUrl)) approveRow.addComponents(new ButtonBuilder().setLabel('🔗 PayPayを開く').setStyle(ButtonStyle.Link).setURL(order.paypayUrl));
-      await sendLog(interaction.guild, `💴 PayPay URL受信\n注文: **${order.id}**\n購入者: <@${order.buyerId}>\nURL（長押しでコピー）: ${order.paypayUrl}`, [], [approveRow]);
+      await sendLog(interaction.guild, `💴 PayPay URL受信\n注文: **${order.id}**\n購入者: <@${order.buyerId}>\n金額: **${Number(order.amount).toLocaleString('ja-JP')}円**${order.couponCode ? `（クーポン \`${order.couponCode}\` 適用済み）` : ''}\nURL（長押しでコピー）: ${order.paypayUrl}`, [], [approveRow]);
       if (order.channelId) {
         try {
           const orderChannel = await interaction.guild.channels.fetch(order.channelId);
@@ -2728,6 +2924,38 @@ client.on(Events.InteractionCreate, async interaction => {
       } catch {
         await interaction.reply({ content: '❌ ロール付与に失敗しました（Botのロール順位を確認してください）。', flags: MessageFlags.Ephemeral });
       }
+      return;
+    }
+
+    if (interaction.customId.startsWith('order_coupon_btn:')) {
+      const orderId = interaction.customId.split(':')[1];
+      const order = data.orders[orderId];
+      if (!order || order.buyerId !== interaction.user.id) {
+        await interaction.reply({ content: '❌ この注文の購入者だけがクーポンを適用できます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (order.state !== ORDER_STATES.WAITING_PAYMENT) {
+        await interaction.reply({ content: '❌ この注文は支払い待ちではないためクーポンを適用できません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (order.couponCode) {
+        await interaction.reply({ content: `⚠️ すでにクーポン「**${order.couponCode}**」が適用されています。`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const modal = new ModalBuilder()
+        .setCustomId(`order_coupon_modal:${orderId}`)
+        .setTitle('🎟️ クーポンを適用');
+      modal.addComponents(
+        new ActionRowBuilder().addComponents(
+          new TextInputBuilder()
+            .setCustomId('coupon_code')
+            .setLabel('クーポンコード')
+            .setStyle(TextInputStyle.Short)
+            .setPlaceholder('例: WELCOME10')
+            .setRequired(true)
+        )
+      );
+      await interaction.showModal(modal);
       return;
     }
 
