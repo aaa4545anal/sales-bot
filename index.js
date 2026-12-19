@@ -274,7 +274,6 @@ function getGuildData(guildId) {
   if (data.config.vendingAchievementChannelId === undefined) {
     data.config.vendingAchievementChannelId = null;
   }
-
   if (data.vending && Object.keys(data.vending).length > 0 && Object.keys(data.machines).length === 0) {
     const defaultId = 'vm_default';
     data.machines[defaultId] = {
@@ -286,6 +285,16 @@ function getGuildData(guildId) {
     };
     delete data.vending;
     delete data.vendingPanels;
+  }
+
+  for (const machine of Object.values(data.machines)) {
+    if (!machine.items) machine.items = {};
+    for (const item of Object.values(machine.items)) {
+      if (!Array.isArray(item.stocks)) item.stocks = [];
+      item.price = Number.isFinite(Number(item.price)) ? Number(item.price) : 0;
+      item.infinite = Boolean(item.infinite);
+      if (!item.id) item.id = `item_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    }
   }
 
   return data;
@@ -1874,6 +1883,13 @@ client.on(Events.InteractionCreate, async interaction => {
         }
         await saveGuildData(targetGuild);
         if (reviewOrder.channelId) setTimeout(async () => { try { const ch=await targetGuild.channels.fetch(reviewOrder.channelId); await ch.delete('実績レビュー投稿完了'); } catch {} }, 5000);
+      } else if (interaction.channelId) {
+        try {
+          const reviewChannel = await targetGuild.channels.fetch(interaction.channelId);
+          if (reviewChannel && /^(買取|販売|質問|購入-)/.test(reviewChannel.name)) {
+            setTimeout(async () => { try { await reviewChannel.delete('実績レビュー投稿完了'); } catch {} }, 5000);
+          }
+        } catch {}
       }
 
       await interaction.editReply({
@@ -2698,9 +2714,13 @@ client.on(Events.InteractionCreate, async interaction => {
     }
 
 
-    if (interaction.customId === 'ticket_close_btn') {
+    if (interaction.customId === 'ticket_close_btn' || interaction.customId === 'channel_delete_btn') {
       const targetChannel = interaction.channel;
       if (!targetChannel) return;
+      if (!isStaffMember(interaction, data)) {
+        await interaction.reply({ content: '❌ チャンネル削除はスタッフのみ実行できます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
 
       await interaction.reply({ content: '🔒 5秒後にチケットを閉じて履歴ログを保存します...' });
 
