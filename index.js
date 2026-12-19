@@ -322,6 +322,59 @@ const ORDER_STATES = Object.freeze({
   REFUNDED: '返金済み',
 });
 const RESERVATION_TIMEOUT_MS = 15 * 60 * 1000;
+const REVIEW_REMINDER_MS = 30 * 60 * 1000; // 納品から30分後に未レビューなら1回リマインド
+
+function findPendingReviewOrder(data, userId) {
+  return Object.values(data.orders || {}).find(
+    o => o.buyerId === userId && o.state === ORDER_STATES.DELIVERED && o.reviewRequired && !o.reviewSubmittedAt
+  ) || null;
+}
+
+function scheduleReviewReminder(guild, order) {
+  if (!order || !order.reviewRequired || order.reviewSubmittedAt || order.reviewReminderSentAt) return;
+  const baseTime = order.deliveredAt ? new Date(order.deliveredAt).getTime() : Date.now();
+  const targetTime = baseTime + REVIEW_REMINDER_MS;
+  const delay = Math.max(5000, targetTime - Date.now());
+
+  setTimeout(async () => {
+    const data = getGuildData(guild.id);
+    const current = data.orders?.[order.id];
+    if (!current || current.state !== ORDER_STATES.DELIVERED || !current.reviewRequired || current.reviewSubmittedAt || current.reviewReminderSentAt) return;
+
+    const reviewRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`open_review_modal:${guild.id}:${current.buyerId}::${current.id}`)
+        .setLabel('✍️ 実績レビューを記入する')
+        .setStyle(ButtonStyle.Success)
+    );
+    const msgContent =
+      `⏰ <@${current.buyerId}> さん、商品「**${current.productName}**」（注文: **${current.id}**）の実績レビューがまだ未記入です。\n` +
+      `下のボタンからご記入をお願いします！（記入後に購入者ロールの付与・次回購入の制限解除が行われます）`;
+
+    let sent = false;
+    if (current.channelId) {
+      try {
+        const ch = await guild.channels.fetch(current.channelId);
+        if (ch?.isTextBased()) {
+          await ch.send({ content: msgContent, components: [reviewRow] });
+          sent = true;
+        }
+      } catch {}
+    }
+    if (!sent) {
+      try {
+        const buyer = await client.users.fetch(current.buyerId);
+        await buyer.send({ content: msgContent, components: [reviewRow] });
+        sent = true;
+      } catch {}
+    }
+
+    if (sent) {
+      current.reviewReminderSentAt = new Date().toISOString();
+      await saveGuildData(guild);
+    }
+  }, delay).unref?.();
+}
 
 function nextOrderNumber(data) {
   data.orderSeq = (Number(data.orderSeq) || 0) + 1;
@@ -512,6 +565,9 @@ async function deliverOrderToBuyer(guild, order) {
   const buyerData = getUserData(data, order.buyerId);
   buyerData.purchases++;
   order.purchasedAt = new Date().toISOString();
+  order.deliveredAt = order.deliveredAt || new Date().toISOString();
+  order.reviewRequired = true; // この更新以降の納品分は実績レビュー必須
+  scheduleReviewReminder(guild, order);
   if (data.config.vipRoleId && buyerData.purchases >= (data.config.vipThreshold || 10)) {
     try {
       const member = await guild.members.fetch(order.buyerId);
@@ -1214,6 +1270,17 @@ const client = new Client({
 client.once(Events.ClientReady, async c => {
   console.log(`ログイン: ${c.user.tag} | AIレビュー生成: ${GEMINI_API_KEY ? '有効' : '未設定（定型文モード）'}`);
   await loadAllGuildData(c);
+
+  // 再起動後も未レビュー注文の30分リマインドを再予約
+  for (const guild of c.guilds.cache.values()) {
+    const data = getGuildData(guild.id);
+    for (const order of Object.values(data.orders || {})) {
+      if (order.state === ORDER_STATES.DELIVERED && order.reviewRequired && !order.reviewSubmittedAt && !order.reviewReminderSentAt) {
+        scheduleReviewReminder(guild, order);
+      }
+    }
+  }
+
 // 6000件への移行をサーバーごとに一度だけ実行
 for (const guild of c.guilds.cache.values()) {
   const data = getGuildData(guild.id);
@@ -1964,6 +2031,26 @@ client.on(Events.InteractionCreate, async interaction => {
       const machineId = interaction.customId.split(':')[1];
       const machine = data.machines[machineId];
       if (isBlacklisted(data, interaction.user.id)) { await interaction.reply({ content: '❌ 現在購入機能を利用できません。', flags: MessageFlags.Ephemeral }); return; }
+
+      // ① 未記入の実績レビューが残っている場合は次の購入をブロック
+      const pendingOrder = findPendingReviewOrder(data, interaction.user.id);
+      if (pendingOrder && !isStaffMember(interaction, data)) {
+        const reviewRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`open_review_modal:${guild.id}:${interaction.user.id}::${pendingOrder.id}`)
+            .setLabel('✍️ 実績レビューを記入する')
+            .setStyle(ButtonStyle.Success)
+        );
+        await interaction.reply({
+          content:
+            `⚠️ 前回の商品「**${pendingOrder.productName}**」（注文: **${pendingOrder.id}**）の実績レビューがまだ未記入です。\n` +
+            `下のボタンからレビューを投稿してから、次の商品を購入してください！`,
+          components: [reviewRow],
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
       const itemId = interaction.values[0];
       const item = machine?.items?.[itemId];
 
@@ -2036,7 +2123,7 @@ client.on(Events.InteractionCreate, async interaction => {
         .setDescription(
           isFree
             ? (freeDelivered
-                ? `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n📦 **先に商品をDM（受信できない場合はこのチャンネル）へお届けしました。**\nよければ下の **「✍️ 実績レビューを記入する」** から感想をご記入ください。`
+                ? `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n📦 **先に商品をDM（受信できない場合はこのチャンネル）へお届けしました。**\nよければ下の **「✍️ 実績レビューを記入する」** から感想をご記入ください。\n※レビュー記入後にチケットのクローズ・購入者ロール付与・次回購入の解放が行われます。`
                 : `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n⚠️ 商品の自動送信に失敗しました。スタッフにお問い合わせください。`)
             : `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
               `注文番号 **${orderId}** を発行しました。\n` +
@@ -2092,7 +2179,7 @@ client.on(Events.InteractionCreate, async interaction => {
             .setTitle('🎁 クーポン適用 — 無料受け取り')
             .setDescription(
               result.freeDelivered
-                ? `<@${order.buyerId}> さん、クーポン **${result.code}** の適用で **0円** になりました！\n📦 **そのまま商品をDM（受信できない場合はこのチャンネル）へお届けしました。**\nよければ下の **「✍️ 実績レビューを記入する」** から感想をご記入ください。`
+                ? `<@${order.buyerId}> さん、クーポン **${result.code}** の適用で **0円** になりました！\n📦 **そのまま商品をDM（受信できない場合はこのチャンネル）へお届けしました。**\nよければ下の **「✍️ 実績レビューを記入する」** から感想をご記入ください。\n※レビュー記入後に購入者ロールの付与・次回購入の解放が行われます。`
                 : `<@${order.buyerId}> さん、クーポン **${result.code}** の適用で **0円** になりました！\n⚠️ 商品の自動送信に失敗しました。スタッフにお問い合わせください。`
             )
             .addFields(
@@ -2205,6 +2292,20 @@ client.on(Events.InteractionCreate, async interaction => {
         'manual'
       );
 
+      // ④ レビュー完了時に「購入者ロール」を自動付与
+      let buyerRoleGranted = false;
+      if (gData.config.buyerRoleId) {
+        try {
+          const member = await targetGuild.members.fetch(interaction.user.id);
+          if (!member.roles.cache.has(gData.config.buyerRoleId)) {
+            await member.roles.add(gData.config.buyerRoleId);
+            buyerRoleGranted = true;
+          }
+        } catch (err) {
+          console.error('購入者ロール自動付与失敗:', err);
+        }
+      }
+
       const reviewOrder = reviewOrderId ? gData.orders?.[reviewOrderId] : null;
       if (reviewOrder) {
         reviewOrder.reviewSubmittedAt = new Date().toISOString();
@@ -2215,6 +2316,7 @@ client.on(Events.InteractionCreate, async interaction => {
             await buyer.send(`🎁 無料商品「${reviewOrder.productName}」の納品データです\n\n${freeContent}`.slice(0, 2000));
             reviewOrder.state = ORDER_STATES.DELIVERED;
             reviewOrder.purchasedAt = new Date().toISOString();
+            reviewOrder.deliveredAt = new Date().toISOString();
           } catch (e) {
             console.error('無料商品DM納品失敗:', e);
             try {
@@ -2223,6 +2325,7 @@ client.on(Events.InteractionCreate, async interaction => {
                 await orderChannel.send(`⚠️ <@${reviewOrder.buyerId}> さんのDMを受信できないため、こちらに納品します。\n🎁 無料商品「${reviewOrder.productName}」の納品データです\n\n${freeContent}`.slice(0, 2000));
                 reviewOrder.state = ORDER_STATES.DELIVERED;
                 reviewOrder.purchasedAt = new Date().toISOString();
+                reviewOrder.deliveredAt = new Date().toISOString();
               } else {
                 await sendLog(targetGuild, `⚠️ 無料商品の自動納品に失敗 | 注文: ${reviewOrder.id} | ${e.message}`);
               }
@@ -2243,7 +2346,7 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       await interaction.editReply({
-        content: `✅ レビューを投稿しました！ありがとうございます！ → <#${postChannel.id}>`,
+        content: `✅ レビューを投稿しました！ありがとうございます！ → <#${postChannel.id}>${buyerRoleGranted ? `\n👑 <@&${gData.config.buyerRoleId}> を付与しました！` : ''}`,
       });
       return;
     }
@@ -3001,7 +3104,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
       await sendLog(guild, `📦 商品受け取り完了 | **${order.id}** | 購入者: <@${order.buyerId}> | 時刻: <t:${Math.floor(Date.now() / 1000)}:f>`);
       await interaction.update({
-        content: `✅ <@${order.buyerId}> さんの商品受け取りが完了しました！下のボタンから **実績レビューの記入** をお願いします。`,
+        content: `✅ <@${order.buyerId}> さんの商品受け取りが完了しました！下のボタンから **実績レビューの記入** をお願いします。\n※レビュー記入後に購入者ロールの付与・チケットの削除・次回購入の解放が行われます。`,
         embeds: [buildOrderEmbed(order)],
         components: [
           ...buildOrderComponents(order),
@@ -3109,13 +3212,6 @@ client.on(Events.InteractionCreate, async interaction => {
         dmSuccess = false;
       }
 
-      if (data.config.buyerRoleId) {
-        try {
-          const m = await guild.members.fetch(buyerId);
-          await m.roles.add(data.config.buyerRoleId);
-        } catch {}
-      }
-
       const remainLabel = item.infinite ? '♾️ 無限' : `${item.stocks.length}個`;
       if (data.config.logChannelId) {
         try {
@@ -3156,6 +3252,22 @@ client.on(Events.InteractionCreate, async interaction => {
       if (!targetChannel) return;
       if (!canCloseTicket(interaction, data)) {
         await interaction.reply({ content: '❌ チケットを削除できるのは作成者本人またはスタッフのみです。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      // ② 未レビューの納品済み注文がある場合は購入者本人からの削除をロック
+      const orderInChannel = Object.values(data.orders || {}).find(o => o.channelId === targetChannel.id);
+      if (
+        orderInChannel &&
+        orderInChannel.state === ORDER_STATES.DELIVERED &&
+        orderInChannel.reviewRequired &&
+        !orderInChannel.reviewSubmittedAt &&
+        !isStaffMember(interaction, data)
+      ) {
+        await interaction.reply({
+          content: '⚠️ 商品受け取り後の **実績レビューを記入してから** チケットを閉じてください。（記入すると自動で削除されます）',
+          flags: MessageFlags.Ephemeral,
+        });
         return;
       }
 
