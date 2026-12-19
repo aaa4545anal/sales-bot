@@ -357,7 +357,7 @@ function buildOrderStaffButtons(order) {
   if (order.state === ORDER_STATES.WAITING_PAYMENT) {
     rows.push(new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払い確認').setStyle(ButtonStyle.Success));
   }
-  if (order.state === ORDER_STATES.PAID) {
+  if (order.state === ORDER_STATES.PAID && Number(order.amount) > 0) {
     rows.push(new ButtonBuilder().setCustomId(`order_deliver:${order.id}`).setLabel('📦 商品納品').setStyle(ButtonStyle.Primary));
   }
   if (![ORDER_STATES.DELIVERED, ORDER_STATES.CANCELLED, ORDER_STATES.REFUNDED].includes(order.state)) {
@@ -367,6 +367,15 @@ function buildOrderStaffButtons(order) {
     rows.push(new ButtonBuilder().setCustomId(`order_refund:${order.id}`).setLabel('返金済み').setStyle(ButtonStyle.Secondary));
   }
   return rows.length ? [new ActionRowBuilder().addComponents(rows)] : [];
+}
+
+function buildOrderComponents(order) {
+  const components = buildOrderStaffButtons(order);
+  if (order.state === ORDER_STATES.DELIVERED || (order.amount === 0 && order.state === ORDER_STATES.PAID)) {
+    const review = new ButtonBuilder().setCustomId(`open_review_modal:${order.guildId}:${order.buyerId}:${encodeURIComponent(order.productName.slice(0, 40))}:${order.id}`).setLabel('✍️ 実績レビューを記入する').setStyle(ButtonStyle.Success);
+    components.push(new ActionRowBuilder().addComponents(review));
+  }
+  return components;
 }
 
 function buildOrderEmbed(order) {
@@ -635,9 +644,9 @@ async function sendAchievement(channel, fallbackUser, custom = null, counterKind
 // ==========================================
 // 5. 「実績を記入（手動）」モーダル（担当者なし）
 // ==========================================
-function buildReviewModal(guildId, defaultProductName = '') {
+function buildReviewModal(guildId, defaultProductName = '', orderId = '') {
   const modal = new ModalBuilder()
-    .setCustomId(`review_submit_modal:${guildId}`)
+    .setCustomId(`review_submit_modal:${guildId}:${orderId}`)
     .setTitle('実績を記入（手動）');
 
   const productInput = new TextInputBuilder()
@@ -1703,14 +1712,15 @@ client.on(Events.InteractionCreate, async interaction => {
       const order = {
         id: orderId, buyerId: interaction.user.id, productName: item.name, amount: item.price - vipDiscount,
         machineId, itemId, infinite: Boolean(item.infinite), reservedContent,
-        state: ORDER_STATES.WAITING_PAYMENT, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        guildId: guild.id, channelId: null,
+        state: item.price === 0 ? ORDER_STATES.PAID : ORDER_STATES.WAITING_PAYMENT, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
         discount: vipDiscount, couponCode: null, responseStartedAt: null, responseCompletedAt: null,
         reservationExpiresAt: new Date(Date.now() + RESERVATION_TIMEOUT_MS).toISOString(), stockReturned: false,
       };
       data.orders[orderId] = order;
       await saveGuildData(guild);
       if (!item.infinite) await refreshMachinePanels(guild, machine);
-      scheduleOrderExpiry(guild, order);
+      if (order.state === ORDER_STATES.WAITING_PAYMENT) scheduleOrderExpiry(guild, order);
 
       const overwrites = [
         { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
@@ -1730,6 +1740,8 @@ client.on(Events.InteractionCreate, async interaction => {
         topic: `vending:${orderId}:${machineId}:${itemId}:${interaction.user.id}`,
         permissionOverwrites: overwrites,
       });
+      order.channelId = ch.id;
+      await saveGuildData(guild);
 
       const embed = new EmbedBuilder()
         .setColor(0x2ECC71)
@@ -1742,29 +1754,43 @@ client.on(Events.InteractionCreate, async interaction => {
         .addFields(
           { name: '自販機', value: machine.name, inline: true },
           { name: '購入商品', value: item.name, inline: true },
-          { name: 'お支払い金額', value: `**${item.price.toLocaleString('ja-JP')}円**`, inline: true },
+          { name: 'お支払い金額', value: `**${order.amount.toLocaleString('ja-JP')}円**`, inline: true },
           { name: '現在在庫', value: item.infinite ? '♾️ 無限' : `${item.stocks.length}個`, inline: true },
           { name: '注文状態', value: order.state, inline: true },
           { name: '商品情報', value: productInfo(item).slice(0, 1024) || '商品説明はありません。', inline: false },
         );
       if (item.imageUrl) embed.setImage(item.imageUrl);
 
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`order_payment:${orderId}`).setLabel('✅ 支払い確認（スタッフ用）').setStyle(ButtonStyle.Success),
-        new ButtonBuilder().setCustomId(`order_cancel:${orderId}`).setLabel('注文キャンセル').setStyle(ButtonStyle.Danger),
+      const orderComponents = buildOrderComponents(order);
+      if (Number(order.amount) > 0) {
+        orderComponents.unshift(new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`order_payment_url:${orderId}`).setLabel('💴 PayPay URLを送る（購入者）').setStyle(ButtonStyle.Primary),
+        ));
+      }
+      orderComponents.push(new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🔒 閉じる').setStyle(ButtonStyle.Secondary)
-      );
+      ));
 
       const staffPing = data.config.staffRoleId ? `<@&${data.config.staffRoleId}>` : '';
-      await ch.send({ content: `${staffPing} <@${interaction.user.id}>`, embeds: [embed], components: [row] });
+      await ch.send({ content: `${staffPing} <@${interaction.user.id}>`, embeds: [embed], components: orderComponents });
       await interaction.editReply({ content: `✅ 専用購入チャンネルを作成しました → <#${ch.id}>` });
       return;
     }
   }
 
   if (interaction.isModalSubmit()) {
+    if (interaction.customId.startsWith('order_paypay_modal:')) {
+      const orderId = interaction.customId.split(':')[1]; const order = getGuildData(interaction.guild?.id || '').orders?.[orderId];
+      if (!order || order.buyerId !== interaction.user.id) { await interaction.reply({content:'❌ 注文が見つかりません。',flags:MessageFlags.Ephemeral}); return; }
+      order.paypayUrl = interaction.fields.getTextInputValue('paypay_url').trim(); order.paypaySubmittedAt = new Date().toISOString();
+      await saveGuildData(interaction.guild);
+      await sendLog(interaction.guild, `💴 PayPay URL受信 | 注文: **${order.id}** | 購入者: <@${order.buyerId}>\n${order.paypayUrl}`);
+      await interaction.reply({content:'✅ PayPay URLをスタッフへ送信しました。確認後に納品されます。',flags:MessageFlags.Ephemeral}); return;
+    }
     if (interaction.customId.startsWith('review_submit_modal:')) {
-      const targetGuildId = interaction.customId.split(':')[1];
+      const reviewParts = interaction.customId.split(':');
+      const targetGuildId = reviewParts[1];
+      const reviewOrderId = reviewParts[2] || null;
       const targetGuild = client.guilds.cache.get(targetGuildId) || interaction.guild;
       if (!targetGuild) {
         await interaction.reply({ content: '❌ 対象サーバーが見つかりませんでした。', flags: MessageFlags.Ephemeral });
@@ -1812,6 +1838,16 @@ client.on(Events.InteractionCreate, async interaction => {
         },
         'manual'
       );
+
+      const reviewOrder = reviewOrderId ? gData.orders?.[reviewOrderId] : null;
+      if (reviewOrder) {
+        reviewOrder.reviewSubmittedAt = new Date().toISOString();
+        if (reviewOrder.amount === 0 && reviewOrder.state === ORDER_STATES.PAID) {
+          try { const buyer = await client.users.fetch(reviewOrder.buyerId); await buyer.send(`🎁 無料商品「${reviewOrder.productName}」の納品データです\n\n${reviewOrder.reservedContent}`); reviewOrder.state = ORDER_STATES.DELIVERED; reviewOrder.purchasedAt = new Date().toISOString(); } catch (e) { await sendLog(targetGuild, `⚠️ 無料商品の自動納品に失敗 | 注文: ${reviewOrder.id} | ${e.message}`); }
+        }
+        await saveGuildData(targetGuild);
+        if (reviewOrder.channelId) setTimeout(async () => { try { const ch=await targetGuild.channels.fetch(reviewOrder.channelId); await ch.delete('実績レビュー投稿完了'); } catch {} }, 5000);
+      }
 
       await interaction.editReply({
         content: `✅ レビューを投稿しました！ありがとうございます！ → <#${postChannel.id}>`,
@@ -2145,6 +2181,7 @@ client.on(Events.InteractionCreate, async interaction => {
       const targetGuildId = parts[1];
       const expectedBuyerId = parts[2];
       const defaultProduct = parts[3] ? decodeURIComponent(parts[3]) : '';
+      const reviewOrderId = parts[4] || '';
 
       if (expectedBuyerId && expectedBuyerId !== 'any' && interaction.user.id !== expectedBuyerId) {
         await interaction.reply({
@@ -2154,7 +2191,7 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
-      await interaction.showModal(buildReviewModal(targetGuildId, defaultProduct));
+      await interaction.showModal(buildReviewModal(targetGuildId, defaultProduct, reviewOrderId));
       return;
     }
 
@@ -2494,6 +2531,14 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
+    if (interaction.customId.startsWith('order_payment_url:')) {
+      const orderId = interaction.customId.split(':')[1]; const order = data.orders[orderId];
+      if (!order || order.buyerId !== interaction.user.id) { await interaction.reply({content:'❌ この注文の購入者だけがPayPay URLを送信できます。',flags:MessageFlags.Ephemeral}); return; }
+      const modal = new ModalBuilder().setCustomId(`order_paypay_modal:${orderId}`).setTitle('PayPay URL送信');
+      modal.addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('paypay_url').setLabel('PayPayの送金リンク').setStyle(TextInputStyle.Short).setPlaceholder('https://pay.paypay.ne.jp/...').setRequired(true)));
+      await interaction.showModal(modal); return;
+    }
+
     if (interaction.customId.startsWith('order_')) {
       if (!isStaffMember(interaction, data)) { await interaction.reply({content:'❌ スタッフ専用です。', flags: MessageFlags.Ephemeral}); return; }
       const [action, orderId] = interaction.customId.split(':');
@@ -2510,7 +2555,7 @@ client.on(Events.InteractionCreate, async interaction => {
         if (order.state !== ORDER_STATES.PAID) { await interaction.reply({content:'❌ 先に支払い確認を行ってください。', flags: MessageFlags.Ephemeral}); return; }
         order.state = ORDER_STATES.DELIVERED;
         let dmSuccess = true;
-        try { const buyer = await client.users.fetch(order.buyerId); await buyer.send(`📦 注文 **${order.id}** の納品データです\n\n${order.reservedContent}`); } catch { dmSuccess = false; }
+        try { const buyer = await client.users.fetch(order.buyerId); const reviewRow = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`open_review_modal:${guild.id}:${order.buyerId}:${encodeURIComponent(order.productName.slice(0,40))}:${order.id}`).setLabel('✍️ 実績レビューを書く').setStyle(ButtonStyle.Success)); await buyer.send({content:`📦 注文 **${order.id}** の納品データです\n\n${order.reservedContent}`,components:[reviewRow]}); } catch { dmSuccess = false; }
         if (!dmSuccess) { await interaction.reply({content:'⚠️ DM送信に失敗しました。注文は納品済みにせず、購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral}); order.state = ORDER_STATES.PAID; return; }
         const buyerData=getUserData(data,order.buyerId); buyerData.purchases++; order.purchasedAt=new Date().toISOString();
         if (data.config.vipRoleId && buyerData.purchases >= (data.config.vipThreshold||10)) { try { const bm=await guild.members.fetch(order.buyerId); await bm.roles.add(data.config.vipRoleId); } catch {} }
@@ -2518,7 +2563,7 @@ client.on(Events.InteractionCreate, async interaction => {
       order.handledBy = interaction.user.id; order.updatedAt = new Date().toISOString();
       await saveGuildData(guild);
       await sendLog(guild, `🧾 注文状態変更 | **${order.id}** | ${before} → **${order.state}** | 操作スタッフ: <@${interaction.user.id}> | 時刻: <t:${Math.floor(Date.now()/1000)}:f>`);
-      await interaction.update({ embeds: [buildOrderEmbed(order)], components: buildOrderStaffButtons(order) });
+      await interaction.update({ embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) });
       return;
     }
 
