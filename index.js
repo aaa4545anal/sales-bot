@@ -233,7 +233,6 @@ function getGuildData(guildId) {
         verifyRoleId: null,
         dbChannelId: null,
         faq: { payment: 'PayPay等のスタッフ確認制です。', delivery: '支払い確認後、DMまたはチケットで納品します。', refund: '返金条件は商品ごとの設定をご確認ください。', expiry: '利用期限は商品情報に記載します。', contact: 'チケットパネルからお問い合わせください。' },
-        termsText: '購入前に利用規約と返金条件を確認し、同意してください。',
         vipRoleId: null,
         vipThreshold: 10,
         vipDiscountRate: 0,
@@ -263,7 +262,6 @@ function getGuildData(guildId) {
   if (!data.blacklist) data.blacklist = {};
   if (!Array.isArray(data.backupHistory)) data.backupHistory = [];
   if (!data.config.faq) data.config.faq = { payment: 'PayPay等のスタッフ確認制です。', delivery: '支払い確認後、DMまたはチケットで納品します。', refund: '返金条件は商品ごとの設定をご確認ください。', expiry: '利用期限は商品情報に記載します。', contact: 'チケットパネルからお問い合わせください。' };
-  if (!data.config.termsText) data.config.termsText = '購入前に利用規約と返金条件を確認し、同意してください。';
   if (data.config.vipThreshold === undefined) data.config.vipThreshold = 10;
   if (data.config.vipDiscountRate === undefined) data.config.vipDiscountRate = 0;
   if (data.config.referralReward === undefined) data.config.referralReward = 0;
@@ -385,7 +383,7 @@ function buildOrderEmbed(order) {
 }
 
 function getUserData(data, userId) {
-  if (!data.users[userId]) data.users[userId] = { purchases: 0, referralCode: `REF-${userId.slice(-6)}`, referredBy: null, referrals: [], couponUses: {}, termsAcceptedAt: null };
+  if (!data.users[userId]) data.users[userId] = { purchases: 0, referralCode: `REF-${userId.slice(-6)}`, referredBy: null, referrals: [], couponUses: {} };
   const user = data.users[userId];
   if (!user.couponUses) user.couponUses = {};
   if (!user.referrals) user.referrals = [];
@@ -1146,11 +1144,9 @@ for (const guild of c.guilds.cache.values()) {
     new SlashCommandBuilder().setName('紹介コード').setDescription('自分の紹介コードを表示します'),
     new SlashCommandBuilder().setName('紹介登録').setDescription('紹介コードを登録します').addStringOption(o=>o.setName('コード').setRequired(true).setDescription('紹介者のコード')),
     new SlashCommandBuilder().setName('紹介設定').setDescription('紹介特典を設定します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addIntegerOption(o=>o.setName('特典').setRequired(true).setDescription('紹介成立時の特典ポイント等')),
-    new SlashCommandBuilder().setName('規約設定').setDescription('購入前に表示する規約を設定します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addStringOption(o=>o.setName('本文').setRequired(true).setDescription('規約・返金条件')),
     new SlashCommandBuilder().setName('ブラックリスト追加').setDescription('購入等を制限します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addUserOption(o=>o.setName('ユーザー').setRequired(true).setDescription('対象')).addStringOption(o=>o.setName('理由').setRequired(true).setDescription('理由')),
     new SlashCommandBuilder().setName('ブラックリスト解除').setDescription('ブラックリストを解除します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addUserOption(o=>o.setName('ユーザー').setRequired(true).setDescription('対象')),
     new SlashCommandBuilder().setName('ブラックリスト確認').setDescription('ブラックリストを確認します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
-    new SlashCommandBuilder().setName('規約同意').setDescription('購入前の規約に同意します'),
     new SlashCommandBuilder().setName('クーポン適用').setDescription('注文にクーポンを適用します').addStringOption(o=>o.setName('注文番号').setRequired(true).setDescription('注文番号')).addStringOption(o=>o.setName('コード').setRequired(true).setDescription('クーポンコード')),
     new SlashCommandBuilder()
       .setName('注文履歴')
@@ -1280,12 +1276,10 @@ client.on(Events.InteractionCreate, async interaction => {
     if (cmd === '紹介コード') { const u=getUserData(data,interaction.user.id); await saveGuildData(guild); await interaction.reply({content:`あなたの紹介コード: **${u.referralCode}**\n紹介成立数: ${u.referrals.length}`,flags:MessageFlags.Ephemeral}); return; }
     if (cmd === '紹介登録') { const code=interaction.options.getString('コード').toUpperCase(); const me=getUserData(data,interaction.user.id); const ref=Object.values(data.users).find(u=>u.referralCode===code); if(!ref||ref.referralCode===me.referralCode||me.referredBy){await interaction.reply({content:'❌ 無効、または登録済みの紹介コードです。',flags:MessageFlags.Ephemeral});return;} me.referredBy=ref.referralCode; ref.referrals.push(interaction.user.id); await saveGuildData(guild); await interaction.reply({content:'✅ 紹介コードを登録しました。',flags:MessageFlags.Ephemeral}); return; }
     if (cmd === '紹介設定') { data.config.referralReward=interaction.options.getInteger('特典'); await saveGuildData(guild); await interaction.reply({content:'✅ 紹介特典の設定を保存しました。',flags:MessageFlags.Ephemeral}); return; }
-    if (cmd === '規約設定') { data.config.termsText=interaction.options.getString('本文'); await saveGuildData(guild); await interaction.reply({content:'✅ 規約を保存しました。',flags:MessageFlags.Ephemeral}); return; }
     if (cmd === 'ブラックリスト追加') { const u=interaction.options.getUser('ユーザー'); data.blacklist[u.id]={userId:u.id,reason:interaction.options.getString('理由'),addedBy:interaction.user.id,addedAt:new Date().toISOString()}; await saveGuildData(guild); await sendLog(guild,`🚫 ブラックリスト追加: <@${u.id}> / ${data.blacklist[u.id].reason}`); await interaction.reply({content:`✅ <@${u.id}> を制限しました。`,flags:MessageFlags.Ephemeral}); return; }
     if (cmd === 'ブラックリスト解除') { const u=interaction.options.getUser('ユーザー'); delete data.blacklist[u.id]; await saveGuildData(guild); await interaction.reply({content:`✅ <@${u.id}> の制限を解除しました。`,flags:MessageFlags.Ephemeral}); return; }
     if (cmd === 'ブラックリスト確認') { const text=Object.values(data.blacklist).map(b=>`<@${b.userId}>: ${b.reason} / <t:${Math.floor(new Date(b.addedAt).getTime()/1000)}:f>`).join('\n')||'なし'; await interaction.reply({content:text,flags:MessageFlags.Ephemeral}); return; }
 
-    if (cmd === '規約同意') { const u=getUserData(data,interaction.user.id); u.termsAcceptedAt=new Date().toISOString(); await saveGuildData(guild); await interaction.reply({content:`✅ 規約への同意を記録しました。\n${data.config.termsText}`,flags:MessageFlags.Ephemeral}); return; }
     if (cmd === 'クーポン適用') { const order=data.orders[interaction.options.getString('注文番号')]; if(!order||order.buyerId!==interaction.user.id||order.state!==ORDER_STATES.WAITING_PAYMENT){await interaction.reply({content:'❌ 対象注文が見つからないか、適用できない状態です。',flags:MessageFlags.Ephemeral});return;} const code=interaction.options.getString('コード').toUpperCase(), c=data.coupons[code], u=getUserData(data,interaction.user.id); if(!c||!c.enabled||(c.expiresAt&&Date.now()>new Date(c.expiresAt).getTime())||c.usedCount>=c.maxUses||(u.couponUses[code]||0)>=c.perUserLimit){await interaction.reply({content:'❌ 使用できないクーポンです。',flags:MessageFlags.Ephemeral});return;} const discount=c.type==='rate'?Math.floor(order.amount*c.value/100):Math.min(order.amount,c.value); order.discount=discount; order.couponCode=code; order.amount=Math.max(0,order.amount-discount); c.usedCount++; u.couponUses[code]=(u.couponUses[code]||0)+1; await saveGuildData(guild); await interaction.reply({content:`✅ ${code} を適用しました。割引: ${discount.toLocaleString('ja-JP')}円 / 支払額: ${order.amount.toLocaleString('ja-JP')}円`,flags:MessageFlags.Ephemeral}); return; }
 
     if (cmd === '初期設定') {
@@ -1700,7 +1694,6 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       const buyerData = getUserData(data, interaction.user.id);
-      if (!buyerData.termsAcceptedAt) { await interaction.reply({content:`❌ 購入前に \`/規約同意\` を実行してください。\n\n${data.config.termsText}`,flags:MessageFlags.Ephemeral}); return; }
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
       const reservedContent = item.infinite ? item.stocks[0] : item.stocks.shift();
@@ -1711,7 +1704,7 @@ client.on(Events.InteractionCreate, async interaction => {
         id: orderId, buyerId: interaction.user.id, productName: item.name, amount: item.price - vipDiscount,
         machineId, itemId, infinite: Boolean(item.infinite), reservedContent,
         state: ORDER_STATES.WAITING_PAYMENT, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-        termsAcceptedAt: getUserData(data, interaction.user.id).termsAcceptedAt || null, discount: vipDiscount, couponCode: null, responseStartedAt: null, responseCompletedAt: null,
+        discount: vipDiscount, couponCode: null, responseStartedAt: null, responseCompletedAt: null,
         reservationExpiresAt: new Date(Date.now() + RESERVATION_TIMEOUT_MS).toISOString(), stockReturned: false,
       };
       data.orders[orderId] = order;
