@@ -1,5 +1,6 @@
 import express from 'express';
 import { readFile, readdir } from 'node:fs/promises';
+import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 import {
   Client,
   GatewayIntentBits,
@@ -23,6 +24,59 @@ import {
 
 const TOKEN = process.env.TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
+// 保存済みデータを復号するため、再起動後も必ず同じ鍵を設定してください。
+const encryptionKeyText = process.env.DB_ENCRYPTION_KEY || '';
+const DB_KEY = Buffer.from(encryptionKeyText, 'base64');
+if (!/^[A-Za-z0-9+/]{43}=$/.test(encryptionKeyText) || DB_KEY.length !== 32) {
+  throw new Error('DB_ENCRYPTION_KEY に32バイトの鍵（base64）を設定してください。生成: node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'base64\'))"');
+}
+let databaseReady = false;
+const workQueues = new Map();
+const expiryTimers = new Map();
+const DB_MAIN_MARKER = '[BOT_DB_MAIN_V2]';
+const DB_ARCHIVE_MARKER = '[BOT_DB_ARCHIVE_V2]';
+
+// 単一Botプロセス内のサーバー単位の更新を直列化。複数プロセスで同時起動しないこと。
+async function withQueue(key, task) {
+  const previous = workQueues.get(key) || Promise.resolve();
+  const next = previous.catch(() => {}).then(task);
+  workQueues.set(key, next);
+  try { return await next; }
+  finally { if (workQueues.get(key) === next) workQueues.delete(key); }
+}
+function encryptSnapshot(data) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', DB_KEY, iv);
+  const body = Buffer.concat([cipher.update(JSON.stringify(data), 'utf8'), cipher.final()]);
+  return Buffer.from(JSON.stringify({ version: 2, algorithm: 'aes-256-gcm', iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), body: body.toString('base64') }));
+}
+function decryptSnapshot(document) {
+  if (document?.version !== 2 || document.algorithm !== 'aes-256-gcm') throw new Error('未対応の暗号化DB形式です');
+  const decipher = createDecipheriv('aes-256-gcm', DB_KEY, Buffer.from(document.iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(document.tag, 'base64'));
+  return JSON.parse(Buffer.concat([decipher.update(Buffer.from(document.body, 'base64')), decipher.final()]).toString('utf8'));
+}
+function validateSnapshot(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !value.config || typeof value.config !== 'object' || Array.isArray(value.config)) throw new Error('DBの構造が不正です');
+  for (const field of ['machines', 'orders', 'escrows', 'users', 'coupons', 'blacklist']) {
+    if (value[field] !== undefined && (!value[field] || typeof value[field] !== 'object' || Array.isArray(value[field]))) throw new Error(`DBの ${field} が不正です`);
+  }
+  return value;
+}
+function parseIntegerInput(raw, { min = 0, max = 100000000 } = {}) {
+  const text = String(raw).trim();
+  if (!/^(0|[1-9][0-9]*)$/.test(text)) throw new Error('半角の整数で入力してください（無料は明示的に0）。');
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${min}〜${max}の整数で入力してください。`);
+  return value;
+}
+function validatePayPayUrl(raw) {
+  const url = new URL(String(raw).trim());
+  if (url.protocol !== 'https:' || url.hostname !== 'pay.paypay.ne.jp' || url.username || url.password || url.port || !/^\/[A-Za-z0-9_-]+\/?$/.test(url.pathname) || url.hash) throw new Error('正規のPayPay送金リンク（https://pay.paypay.ne.jp/...）を入力してください。');
+  return url.href;
+}
+const ADMIN_COMMANDS = new Set(['初期設定', 'チケットパネル', '自販機作成', '自販機画像設定', '商品画像設定', '自販機商品追加', '自販機設置', '自販機在庫確認', '認証パネル', 'お知らせ', 'faq設定', '管理ダッシュボード', '商品情報設定', 'クーポン作成', 'クーポン停止', 'クーポン確認', 'vip設定', '紹介設定', 'ブラックリスト追加', 'ブラックリスト解除', 'ブラックリスト確認', '売上', '納品結果確認', '仲介納品確認']);
+
 
 const app = express();
 app.get('/', (_req, res) => res.send('alive'));
@@ -310,7 +364,8 @@ function getGuildData(guildId) {
     if (!machine.items) machine.items = {};
     for (const item of Object.values(machine.items)) {
       if (!Array.isArray(item.stocks)) item.stocks = [];
-      item.price = Number.isFinite(Number(item.price)) ? Number(item.price) : 0;
+      const price = Number(item.price);
+      if (Number.isFinite(price)) item.price = price;
       item.infinite = Boolean(item.infinite);
       if (!item.id) item.id = `item_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
     }
@@ -343,6 +398,8 @@ function scheduleReviewReminder(guild, order) {
   const delay = Math.max(5000, targetTime - Date.now());
 
   setTimeout(async () => {
+    try {
+    if (dbBlockedGuilds.has(guild.id)) return;
     const data = getGuildData(guild.id);
     const current = data.orders?.[order.id];
     if (!current || current.state !== ORDER_STATES.DELIVERED || !current.reviewRequired || current.reviewSubmittedAt || current.reviewReminderSentAt) return;
@@ -379,6 +436,7 @@ function scheduleReviewReminder(guild, order) {
       current.reviewReminderSentAt = new Date().toISOString();
       await saveGuildData(guild);
     }
+    } catch (error) { console.error('レビュー通知処理失敗:', error); }
   }, delay).unref?.();
 }
 
@@ -434,20 +492,43 @@ async function returnReservedStock(guild, order) {
   }
 }
 
+function clearOrderExpiry(guildId, orderId) {
+  const key = `${guildId}:${orderId}`;
+  clearTimeout(expiryTimers.get(key));
+  expiryTimers.delete(key);
+}
 function scheduleOrderExpiry(guild, order) {
-  const parsedExpiry = order.reservationExpiresAt ? new Date(order.reservationExpiresAt).getTime() : NaN;
-  const expiry = Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + RESERVATION_TIMEOUT_MS;
-  const delay = Math.max(1000, expiry - Date.now());
-  setTimeout(async () => {
-    const current = getGuildData(guild.id).orders?.[order.id];
-    if (!current || current.state !== ORDER_STATES.WAITING_PAYMENT) return;
-    current.state = ORDER_STATES.CANCELLED;
-    current.cancelReason = '支払い確認期限切れ';
-    current.updatedAt = new Date().toISOString();
-    await returnReservedStock(guild, current);
-    await sendLog(guild, `⏱️ 注文自動キャンセル | 注文番号: **${current.id}** | 理由: 支払い確認期限切れ`);
-    await saveGuildData(guild);
-  }, delay).unref?.();
+  clearOrderExpiry(guild.id, order.id);
+  if (![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) return;
+  const key = `${guild.id}:${order.id}`;
+  const parsed = new Date(order.reservationExpiresAt).getTime();
+  const expiry = Number.isFinite(parsed) ? parsed : Date.now() + RESERVATION_TIMEOUT_MS;
+  order.reservationExpiresAt = new Date(expiry).toISOString();
+  const timer = setTimeout(() => {
+    expiryTimers.delete(key);
+    withQueue(`guild:${guild.id}`, async () => {
+      const current = getGuildData(guild.id).orders?.[order.id];
+      if (!current || ![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(current.state)) return;
+      if (Date.now() < new Date(current.reservationExpiresAt).getTime()) { scheduleOrderExpiry(guild, current); return; }
+      // URL提出済みは着金済みの可能性があるため、在庫を自動で他人に再販売しない。
+      if (current.state === ORDER_STATES.PAYMENT_REVIEW) {
+        if (!current.paymentReviewOverdueAt) {
+          current.paymentReviewOverdueAt = new Date().toISOString();
+          await saveGuildData(guild);
+          await sendLog(guild, `⚠️ 支払い確認期限超過 | **${current.id}** | 着金確認後に認証またはキャンセルしてください。在庫は保留中です。`);
+        }
+        return;
+      }
+      current.state = ORDER_STATES.CANCELLED;
+      current.cancelReason = '支払い期限切れ';
+      current.cancelledAt = current.updatedAt = new Date().toISOString();
+      await returnReservedStock(guild, current);
+      await saveGuildData(guild);
+      await sendLog(guild, `⏱️ 注文自動キャンセル | **${current.id}** | 支払い期限切れ`);
+    }).catch(error => console.error('注文期限処理失敗:', error));
+  }, Math.max(1, Math.min(2147483647, expiry - Date.now())));
+  timer.unref?.();
+  expiryTimers.set(key, timer);
 }
 
 function buildOrderStaffButtons(order) {
@@ -544,43 +625,63 @@ function buildOrderEmbed(order) {
 }
 
 async function deliverOrderToBuyer(guild, order) {
-  const reviewRow = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`open_review_modal:${guild.id}:${order.buyerId}::${order.id}`)
-      .setLabel('✍️ 実績レビューを書く')
-      .setStyle(ButtonStyle.Success),
-  );
+  if (!order || order.state !== ORDER_STATES.PAID || order.stockReturned || order.deliveryUncertain) throw new Error('この注文は納品できる状態ではありません');
+  if (order.deliveryInProgress) throw new Error('納品処理中です');
   const content = String(order.reservedContent ?? '');
+  if (!content) throw new Error('予約済み納品データがありません。スタッフが在庫を確認してください');
+  order.deliveryInProgress = true;
   try {
-    const buyer = await client.users.fetch(order.buyerId);
-    await buyer.send({
-      content: `📦 注文 **${order.id}** の納品データです\n\n${content}`.slice(0, 2000),
-      components: [reviewRow],
-    });
-  } catch (err) {
-    console.error('DM納品失敗:', err);
-    const orderChannel = order.channelId ? await guild.channels.fetch(order.channelId) : null;
-    if (!orderChannel?.isTextBased()) throw new Error('DM送信と注文チャンネル納品の両方に失敗しました');
-    await orderChannel.send({
-      content: `⚠️ <@${order.buyerId}> さんのDMを受信できないため、この購入チャンネル内で納品します。\n📦 注文 **${order.id}** の納品データです\n\n${content}`.slice(0, 2000),
-      components: [reviewRow],
-    });
-    order.deliveryMethod = '注文チャンネル（DM拒否）';
-  }
-  const data = getGuildData(guild.id);
-  const buyerData = getUserData(data, order.buyerId);
-  buyerData.purchases++;
-  order.purchasedAt = new Date().toISOString();
-  order.deliveredAt = order.deliveredAt || new Date().toISOString();
-  order.reviewRequired = true; // この更新以降の納品分は実績レビュー必須
-  scheduleReviewReminder(guild, order);
-  if (data.config.vipRoleId && buyerData.purchases >= (data.config.vipThreshold || 10)) {
+    // 外部送信より先に保存。再起動で送信結果が不明な場合は自動再送しません。
+    order.deliveryAttemptAt = new Date().toISOString();
+    await saveGuildData(guild);
+    const reviewRow = new ActionRowBuilder().addComponents(new ButtonBuilder()
+      .setCustomId(`open_review_modal:${guild.id}:${order.buyerId}::${order.id}`)
+      .setLabel('✍️ 実績レビューを書く').setStyle(ButtonStyle.Success));
+    const makePayload = (prefix) => {
+      const text = `${prefix}\n\n${content}`;
+      return text.length <= 2000
+        ? { content: text, components: [reviewRow], allowedMentions: { parse: [] } }
+        : { content: prefix, files: [new AttachmentBuilder(Buffer.from(content, 'utf8'), { name: `delivery-${order.id}.txt` })], components: [reviewRow], allowedMentions: { parse: [] } };
+    };
+    let message;
     try {
-      const member = await guild.members.fetch(order.buyerId);
-      await member.roles.add(data.config.vipRoleId);
-    } catch {}
+      const buyer = await client.users.fetch(order.buyerId);
+      message = await buyer.send(makePayload(`📦 注文 **${order.id}** の納品データです`));
+      order.deliveryMethod = 'DM';
+    } catch (error) {
+      // 明確なDM拒否のみ代替納品。通信タイムアウト等は送信済みか不明なので二重送信しない。
+      if (Number(error.code) !== 50007) throw error;
+      const channel = order.channelId ? await guild.channels.fetch(order.channelId) : null;
+      if (!channel?.isTextBased()) throw new Error('DM拒否・注文チャンネルも利用できません');
+      message = await channel.send(makePayload(`⚠️ DMを受信できないため注文 **${order.id}** をこの購入チャンネルへ納品します。`));
+      order.deliveryMethod = '注文チャンネル（DM拒否）';
+    }
+    const data = getGuildData(guild.id);
+    const buyerData = getUserData(data, order.buyerId);
+    if (!order.purchaseCountedAt) {
+      buyerData.purchases = (Number(buyerData.purchases) || 0) + 1;
+      order.purchaseCountedAt = new Date().toISOString();
+    }
+    order.deliveryMessageId = message.id;
+    order.state = ORDER_STATES.DELIVERED;
+    order.purchasedAt = order.purchasedAt || new Date().toISOString();
+    order.deliveredAt = order.deliveredAt || new Date().toISOString();
+    order.updatedAt = new Date().toISOString();
+    order.reviewRequired = true;
+    order.deliveryInProgress = false;
+    await saveGuildData(guild);
+    scheduleReviewReminder(guild, order);
+    if (data.config.vipRoleId && buyerData.purchases >= (data.config.vipThreshold || 10)) {
+      try { const member = await guild.members.fetch(order.buyerId); await member.roles.add(data.config.vipRoleId); } catch {}
+    }
+    return true;
+  } catch (error) {
+    // 納品途中の失敗はスタッフの目視確認が必要。再試行して同じ秘密を二重送信しない。
+    order.deliveryInProgress = false;
+    order.deliveryUncertain = true;
+    try { await saveGuildData(guild); } catch {}
+    throw error;
   }
-  return true;
 }
 
 function getUserData(data, userId) {
@@ -658,6 +759,7 @@ async function applyOrderCoupon(guild, order, userId, rawCode) {
   let freeDelivered = false;
   if (Number(order.amount) === 0) {
     order.state = ORDER_STATES.PAID;
+    clearOrderExpiry(guild.id, order.id);
     try {
       await deliverOrderToBuyer(guild, order);
       order.state = ORDER_STATES.DELIVERED;
@@ -703,97 +805,117 @@ function dashboardEmbed(guild, data) {
   ).setFooter({ text: `${guild.name} | 更新: ${new Date().toLocaleString('ja-JP')}` });
 }
 
-async function saveGuildData(guild) {
-  if (dbBlockedGuilds.has(guild.id)) {
-    console.warn(`[保存ブロック] ${guild.name} はDB復元に失敗しているため上書きを中止しました`);
-    return;
-  }
-
+async function ensurePrivateDbChannel(guild, channel = null) {
   const data = getGuildData(guild.id);
-  let dbChannel = data.config.dbChannelId
-    ? guild.channels.cache.get(data.config.dbChannelId)
-    : guild.channels.cache.find(c => c.name === 'bot-database' && c.type === ChannelType.GuildText);
+  if (!channel) {
+    if (data.config.dbChannelId) channel = await guild.channels.fetch(data.config.dbChannelId);
+    else {
+      await guild.channels.fetch();
+      channel = guild.channels.cache.find(c => c.name === 'bot-database' && c.type === ChannelType.GuildText);
+    }
+  }
+  if (channel && channel.type !== ChannelType.GuildText) throw new Error('DB保存先はテキストチャンネルである必要があります');
+  await guild.roles.fetch();
+  // @everyoneのdenyだけでは別ロールのallowに勝てないため、全ロールを明示的に拒否します。
+  // AdministratorはDiscord仕様により閲覧可能です。管理者は信頼する必要があります。
+  const overwrites = [...guild.roles.cache.values()].map(role => ({ id: role.id, deny: [PermissionFlagsBits.ViewChannel] }));
+  overwrites.push({ id: guild.client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles] });
+  if (!channel) {
+    channel = await guild.channels.create({ name: 'bot-database', type: ChannelType.GuildText,
+      topic: 'Bot暗号化DB・バックアップ（削除しないでください）', permissionOverwrites: overwrites });
+  } else {
+    await channel.permissionOverwrites.set(overwrites, 'DB保存先の機密情報保護');
+  }
+  const botPermissions = channel.permissionsFor(guild.client.user.id);
+  if (!botPermissions?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles])) throw new Error('BotにDB保存先の必要権限がありません');
+  for (const role of guild.roles.cache.values()) {
+    if (role.permissions.has(PermissionFlagsBits.Administrator)) continue;
+    if (channel.permissionsFor(role)?.has(PermissionFlagsBits.ViewChannel)) throw new Error(`DB保存先を非公開にできませんでした: ${role.id}`);
+  }
+  data.config.dbChannelId = channel.id;
+  return channel;
+}
 
-  if (!dbChannel) {
+async function saveGuildData(guild) {
+  return withQueue(`db:${guild.id}`, async () => {
+    if (dbBlockedGuilds.has(guild.id)) throw new Error('DB保護中のため上書きを禁止しました');
     try {
-      dbChannel = await guild.channels.create({
-        name: 'bot-database',
-        type: ChannelType.GuildText,
-        topic: '※Botの在庫・設定自動保存用チャンネル（削除しないでください）',
-        permissionOverwrites: [
-          { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
-          { id: guild.client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
-        ],
-      });
-      data.config.dbChannelId = dbChannel.id;
-    } catch (e) {
-      console.error('DBチャンネル作成失敗:', e);
-      return;
+      const data = getGuildData(guild.id);
+      const channel = await ensurePrivateDbChannel(guild);
+      const messages = await channel.messages.fetch({ limit: 100 });
+      let main = data._dbMainMessageId ? await channel.messages.fetch(data._dbMainMessageId).catch(() => null) : null;
+      if (!main || main.author.id !== guild.client.user.id || !main.content.startsWith(DB_MAIN_MARKER)) {
+        main = messages.find(m => m.author.id === guild.client.user.id && m.content.startsWith(DB_MAIN_MARKER));
+      }
+      const now = Date.now();
+      if (!data._lastBackupArchiveAt || now - data._lastBackupArchiveAt >= 60 * 60 * 1000) {
+        data._lastBackupArchiveAt = now;
+        const archive = await channel.send({ content: `${DB_ARCHIVE_MARKER} ${new Date(now).toISOString()}`,
+          files: [new AttachmentBuilder(encryptSnapshot(data), { name: `db-${now}.enc.json` })] });
+        data.backupHistory = [...(data.backupHistory || []), archive.id].slice(-10);
+        // 暗号化アーカイブのみ10件を保持。旧平文の履歴には触れません。
+        const stale = [...messages.values()].filter(m => m.author.id === guild.client.user.id && m.content.startsWith(DB_ARCHIVE_MARKER) && !data.backupHistory.includes(m.id));
+        for (const message of stale) await message.delete().catch(error => console.warn('古いバックアップ削除失敗:', error.message));
+      }
+      const payload = { content: `${DB_MAIN_MARKER} 最終更新: <t:${Math.floor(now / 1000)}:R>`,
+        files: [new AttachmentBuilder(encryptSnapshot(data), { name: 'db.enc.json' })] };
+      if (main) await main.edit(payload);
+      else main = await channel.send(payload);
+      data._dbMainMessageId = main.id;
+    } catch (error) {
+      dbBlockedGuilds.add(guild.id);
+      console.error('DB保存失敗・このサーバーの操作を停止しました:', error);
+      throw error;
     }
-  }
-
-  const jsonStr = JSON.stringify(data);
-  const buf = Buffer.from(jsonStr, 'utf-8');
-  const file = new AttachmentBuilder(buf, { name: 'db.json' });
-
-  try {
-    const msgs = await dbChannel.messages.fetch({ limit: 5 });
-    const botMsg = msgs.find(m => m.author.id === guild.client.user.id && m.attachments.size > 0);
-    if (botMsg) {
-      await botMsg.edit({ content: `最終更新: <t:${Math.floor(Date.now() / 1000)}:R>`, files: [file] });
-    } else {
-      await dbChannel.send({ content: `最終更新: <t:${Math.floor(Date.now() / 1000)}:R>`, files: [file] });
-    }
-    if (!data._lastBackupArchiveAt || Date.now() - data._lastBackupArchiveAt > 60 * 60 * 1000) {
-      const archive = await dbChannel.send({ content: `📦 過去バックアップ（${new Date().toISOString()}）`, files: [new AttachmentBuilder(buf, { name: `db-${Date.now()}.json` })] });
-      data._lastBackupArchiveAt = Date.now(); data.backupHistory = [...(data.backupHistory || []), archive.id].slice(-10);
-    }
-  } catch (e) {
-    console.error('DB保存エラー:', e);
-    try { await sendLog(guild, `⚠️ データベース保存に失敗しました: ${e.message}`); } catch {}
-  }
+  });
 }
 
 async function loadAllGuildData(client) {
   for (const guild of client.guilds.cache.values()) {
-    const dbChannel = guild.channels.cache.find(c => c.name === 'bot-database' && c.type === ChannelType.GuildText);
-    if (!dbChannel) continue;
     try {
-      const msgs = await dbChannel.messages.fetch({ limit: 20 });
-      const candidates = [...msgs.values()].filter(
-        m => m.author.id === client.user.id && m.attachments.size > 0
-      );
-      if (candidates.length === 0) continue;
-
-      let restored = null;
-      for (const msg of candidates) {
+      await guild.channels.fetch();
+      const channel = guild.channels.cache.find(c => c.name === 'bot-database' && c.type === ChannelType.GuildText);
+      if (!channel) continue; // 新規サーバーは最初の保存時に作成します。
+      await ensurePrivateDbChannel(guild, channel);
+      const messages = await channel.messages.fetch({ limit: 100 });
+      const botMessages = [...messages.values()].filter(m => m.author.id === client.user.id)
+        .sort((a, b) => (b.editedTimestamp || b.createdTimestamp) - (a.editedTimestamp || a.createdTimestamp));
+      const candidates = botMessages.filter(m => m.attachments.size > 0);
+      // 通常保存とアーカイブを混同しない。メインが存在するならその復元失敗を黙って巻き戻さない。
+      const main = botMessages.find(m => m.content.startsWith(DB_MAIN_MARKER));
+      if (main && main.attachments.size === 0) throw new Error('メインDBの添付が欠落しています。アーカイブへ自動で巻き戻しません');
+      const sources = main ? [main] : candidates;
+      if (!sources.length) continue;
+      let restored = null, legacy = false;
+      for (const message of sources) {
         try {
-          const url = msg.attachments.first().url;
-          const res = await fetch(url);
-          if (!res.ok) continue;
-          const parsed = await res.json();
-          if (parsed && typeof parsed === 'object') {
-            restored = parsed;
-            break;
-          }
-        } catch {}
+          const response = await fetch(message.attachments.first().url, { signal: AbortSignal.timeout(30000) });
+          if (!response.ok) throw new Error(`DB取得失敗: HTTP ${response.status}`);
+          const document = await response.json();
+          const encrypted = document?.version === 2 && document?.algorithm === 'aes-256-gcm';
+          if (message.content.startsWith(DB_MAIN_MARKER) && !encrypted) throw new Error('暗号化メインDBが不正です');
+          restored = validateSnapshot(encrypted ? decryptSnapshot(document) : document);
+          legacy = !encrypted;
+          if (main) restored._dbMainMessageId = main.id;
+          break;
+        } catch (error) { console.warn('DB候補読み込み失敗:', error.message); }
       }
-
-      if (!restored) {
-        dbBlockedGuilds.add(guild.id);
-        console.error(`[DB復元失敗] ${guild.name}: 有効なJSONが見つからないため上書きを保護しました`);
-        continue;
-      }
-
-      if (!restored.config) restored.config = {};
-      restored.config.dbChannelId = dbChannel.id;
+      if (!restored) throw new Error('復元可能なDBがありません。鍵を変更せず、バックアップを確認してください');
+      restored.config.dbChannelId = channel.id;
       store.set(guild.id, restored);
       getGuildData(guild.id);
       dbBlockedGuilds.delete(guild.id);
-      console.log(`[DB復元] ${guild.name} のデータを読み込みました（自販機数: ${Object.keys(restored.machines || {}).length}）`);
-    } catch (e) {
+      if (legacy) {
+        // 元の平文バックアップは非公開のまま残す。移行完了後、管理者が削除できます。
+        delete restored._dbMainMessageId;
+        restored._lastBackupArchiveAt = 0;
+        await saveGuildData(guild);
+        console.warn(`[DB暗号化移行] ${guild.name}: 旧平文添付は非公開化済み。確認後に削除してください。`);
+      }
+      console.log(`[DB復元] ${guild.name}: 自販機 ${Object.keys(restored.machines || {}).length}台`);
+    } catch (error) {
       dbBlockedGuilds.add(guild.id);
-      console.error(`[DB復元失敗] ${guild.name}:`, e);
+      console.error(`[DB復元失敗・操作停止] ${guild.name}:`, error);
     }
   }
 }
@@ -1024,7 +1146,7 @@ function clearAllTimers() {
 // 6. 自販機パネル生成＆対象自販機の全パネル更新
 // ==========================================
 function isItemAvailable(item) {
-  return item && item.stocks.length > 0;
+  return item && !item.disabled && Number.isSafeInteger(item.price) && item.price >= 0 && item.price <= 100000000 && Array.isArray(item.stocks) && item.stocks.length > 0;
 }
 
 function buildVendingPayload(guild, machine) {
@@ -1168,8 +1290,8 @@ function buildTicketModal(categoryType, parentCategoryId = 'none') {
 function buildEscrowStatusEmbed(escrow) {
   const stepDescriptions = {
     1: '① 買い手がチケットを作成しました。\n👉 **仲介オーナー（スタッフ）** は下の「🙋 仲介を受け取る」ボタンを押してください。',
-    2: '② オーナーが仲介を受け取りました！\n👉 **売り手** は下の「🔐 メアド・パス＆動画2本を提出」から、**メアド・パスワード・ログアウト動画・ゲーム削除動画** を提出してください。\n🤖 提出後、Botが内容を自動で確認します。',
-    3: '③ 🤖 Botによるアカウント情報・確認動画の自動確認が完了しました！\n👉 **買い手** は売り手へお支払い（送金）を行ってください。\n👉 着金確認後、**売り手 または オーナー** が「💴 入金確認完了」を押してください。',
+    2: '② オーナーが仲介を受け取りました！\n👉 **売り手** は下の「🔐 メアド・パス＆動画2本を提出」から、**メアド・パスワード・ログアウト動画・ゲーム削除動画** を提出してください。\n提出後、担当スタッフが内容を確認します。',
+    3: '③ 担当スタッフによるアカウント情報・確認動画の確認が完了しました！\n👉 **買い手** は売り手へお支払い（送金）を行ってください。\n👉 着金確認後、**売り手 または オーナー** が「💴 入金確認完了」を押してください。',
     4: '④ 売り手への入金が確認されました！\n👉 **オーナー** は「📦 買い手へアカウント情報を引き渡す」を押して買い手へアカウント情報を渡してください。',
     5: '⑤ 買い手へのアカウント引き渡しが完了しました！\n👉 **買い手** は「✍️ 実績レビューを記入する」ボタンから感想の投稿をお願いします。',
   };
@@ -1196,7 +1318,7 @@ function buildEscrowStatusEmbed(escrow) {
       { name: '💰 金額・支払方法', value: escrow.priceInfo, inline: true },
       {
         name: '📋 提出状況',
-        value: `メアド・パス: ${escrow.credentialsSubmitted ? '✅ 提出済み（Bot確認対象）' : '⬜ 未提出'} / 提出動画: **${videoCount}本**`,
+        value: `メアド・パス: ${escrow.credentialsSubmitted ? '✅ 提出済み（スタッフ確認対象）' : '⬜ 未提出'} / 提出動画: **${videoCount}本**`,
         inline: false,
       }
     )
@@ -1276,11 +1398,16 @@ const client = new Client({
 client.once(Events.ClientReady, async c => {
   console.log(`ログイン: ${c.user.tag} | AIレビュー生成: ${GEMINI_API_KEY ? '有効' : '未設定（定型文モード）'}`);
   await loadAllGuildData(c);
+  databaseReady = true;
 
   // 再起動後も未レビュー注文の30分リマインドを再予約
   for (const guild of c.guilds.cache.values()) {
     const data = getGuildData(guild.id);
+    if (dbBlockedGuilds.has(guild.id)) continue;
+    for (const escrow of Object.values(data.escrows || {})) { if (escrow.step === 4 && escrow.deliveryAttemptedAt) escrow.deliveryUncertain = true; }
     for (const order of Object.values(data.orders || {})) {
+      if (order.deliveryInProgress) { order.deliveryInProgress = false; order.deliveryUncertain = true; }
+      if ([ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) scheduleOrderExpiry(guild, order);
       if (order.state === ORDER_STATES.DELIVERED && order.reviewRequired && !order.reviewSubmittedAt && !order.reviewReminderSentAt) {
         scheduleReviewReminder(guild, order);
       }
@@ -1291,7 +1418,7 @@ client.once(Events.ClientReady, async c => {
 for (const guild of c.guilds.cache.values()) {
   const data = getGuildData(guild.id);
 
-  if (data.counter6000Migrated) continue;
+  if (dbBlockedGuilds.has(guild.id) || data.counter6000Migrated) continue;
 
   const targets = [
     ['manual', data.config.achievementChannelId],
@@ -1326,6 +1453,12 @@ for (const guild of c.guilds.cache.values()) {
   }
 }
   const commands = [
+    new SlashCommandBuilder().setName('仲介納品確認').setDescription('仲介のDM送信結果を目視確認して復旧します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o => o.setName('チャンネルid').setDescription('仲介チケットのチャンネルID').setRequired(true))
+      .addStringOption(o => o.setName('結果').setDescription('必ずDM送信履歴を確認してください').setRequired(true).addChoices({ name: '送信済みを目視確認', value: 'sent' }, { name: '未送信を目視確認（再送を許可）', value: 'not_sent' })),
+    new SlashCommandBuilder().setName('納品結果確認').setDescription('送信結果不明の注文を、DM・チケット目視確認後に復旧します').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o => o.setName('注文番号').setDescription('対象の注文番号').setRequired(true))
+      .addStringOption(o => o.setName('結果').setDescription('必ず送信履歴を確認してください').setRequired(true).addChoices({ name: '送信済みを目視確認', value: 'sent' }, { name: '未送信を目視確認（再送を許可）', value: 'not_sent' })),
     new SlashCommandBuilder()
       .setName('実績')
       .setDescription('販売実績を今すぐ1回表示します（AIレビュー生成対応）'),
@@ -1478,8 +1611,45 @@ for (const guild of c.guilds.cache.values()) {
 // 9. インタラクション処理
 // ==========================================
 client.on(Events.InteractionCreate, async interaction => {
+  const targetGuildId = interaction.guildId || (/^(open_review_modal|review_submit_modal|escrow_dm_verify):/.test(interaction.customId || '') ? interaction.customId.split(':')[1] : null);
+  if (!databaseReady || (targetGuildId && dbBlockedGuilds.has(targetGuildId))) {
+    if (interaction.isAutocomplete()) { await interaction.respond([]).catch(() => {}); return; }
+    await interaction.reply({ content: '❌ DB読み込み中、または復元・保存に問題があります。管理者が確認するまで操作を停止しています。', flags: MessageFlags.Ephemeral }).catch(() => {});
+    return;
+  }
+  // キュー待機とネットワーク処理でDiscordの3秒応答期限を超えないようにする。
+  const opensModal = (interaction.isChatInputCommand() && ['実績記入', '自販機商品追加', 'お知らせ'].includes(interaction.commandName))
+    || (interaction.isStringSelectMenu() && interaction.customId.startsWith('ticket_create_select_'))
+    || (interaction.isButton() && /^(open_review_modal:|escrow_submit_cred:|ticket_open_btn_|order_coupon_btn:|order_payment_url:)/.test(interaction.customId));
+  const queued = !interaction.isAutocomplete() && !opensModal;
+  const run = async () => {
+    if (targetGuildId && dbBlockedGuilds.has(targetGuildId)) throw new Error('このサーバーのDB操作は停止中です');
+    const adapt = (method) => { const original = interaction[method].bind(interaction); interaction[method] = async options => {
+      if (interaction.deferred) {
+        if (method === 'deferReply') return;
+        if (method === 'reply') { const payload = { ...options }; delete payload.flags; return interaction.editReply(payload); }
+        if (method === 'update') { const result = await interaction.message.edit(options); await interaction.deleteReply().catch(() => {}); return result; }
+      }
+      return original(options);
+    }; };
+    if (queued) { adapt('deferReply'); adapt('reply'); adapt('update'); }
+    await handleInteraction(interaction);
+  };
+  try {
+    if (queued) {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      await withQueue(`guild:${targetGuildId || interaction.user.id}`, run);
+    } else await run();
+  } catch (error) {
+    console.error('インタラクション処理失敗:', error);
+    const payload = { content: '❌ 処理を完了できませんでした。連打・再購入せず、スタッフに確認してください。', flags: MessageFlags.Ephemeral };
+    try { if (interaction.deferred) { delete payload.flags; await interaction.editReply(payload); } else if (interaction.replied) await interaction.followUp(payload); else await interaction.reply(payload); } catch {}
+  }
+});
+async function handleInteraction(interaction) {
   if (interaction.isAutocomplete()) {
     if (!interaction.guild) return;
+    if (ADMIN_COMMANDS.has(interaction.commandName) && !interaction.member?.permissions?.has(PermissionFlagsBits.Administrator)) { await interaction.respond([]); return; }
     const data = getGuildData(interaction.guild.id);
     const focusedOption = interaction.options.getFocused(true);
     const focused = String(focusedOption.value || '').toLowerCase();
@@ -1503,7 +1673,43 @@ client.on(Events.InteractionCreate, async interaction => {
     if (!guild) return;
     const data = getGuildData(guild.id);
     const cmd = interaction.commandName;
+    if (ADMIN_COMMANDS.has(cmd) && !interaction.member?.permissions?.has(PermissionFlagsBits.Administrator)) {
+      await interaction.reply({ content: '❌ 管理者専用です。', flags: MessageFlags.Ephemeral }); return;
+    }
 
+    if (cmd === '仲介納品確認') {
+      const chId = interaction.options.getString('チャンネルid');
+      const escrow = data.escrows[chId];
+      if (!escrow || escrow.step !== 4 || (!escrow.deliveryUncertain && !escrow.deliveryAttemptedAt)) { await interaction.reply({ content: '❌ 送信結果の確認が必要な仲介のみ対象です。', flags: MessageFlags.Ephemeral }); return; }
+      const result = interaction.options.getString('結果');
+      if (!['sent', 'not_sent'].includes(result)) throw new Error('確認結果が不正です');
+      escrow.deliveryUncertain = false;
+      escrow.deliveryResolution = { by: interaction.user.id, result, at: new Date().toISOString() };
+      if (result === 'sent') { escrow.step = 5; escrow.deliveredAt = new Date().toISOString(); escrow.email = ''; escrow.password = ''; escrow.note = ''; escrow.videoUrls = []; }
+      else delete escrow.deliveryAttemptedAt;
+      await saveGuildData(guild);
+      try { const ch = await guild.channels.fetch(chId); const panel = await ch.messages.fetch(escrow.panelMessageId); await panel.edit({ embeds: [buildEscrowStatusEmbed(escrow)], components: buildEscrowButtons(guild.id, chId, escrow) }); } catch {}
+      await sendLog(guild, `🛠️ 仲介納品結果を目視確認 | <#${chId}> | ${result} | 管理者: <@${interaction.user.id}>`);
+      await interaction.reply({ content: result === 'sent' ? '✅ 仲介を引き渡し済みとして復旧しました。' : '✅ 未送信として復旧しました。担当スタッフが引き渡しボタンから再送できます。', flags: MessageFlags.Ephemeral }); return;
+    }
+    if (cmd === '納品結果確認') {
+      const order = data.orders[interaction.options.getString('注文番号')];
+      if (!order || !order.deliveryUncertain) { await interaction.reply({ content: '❌ 送信結果不明の注文のみ対象です。', flags: MessageFlags.Ephemeral }); return; }
+      const result = interaction.options.getString('結果');
+      if (!['sent', 'not_sent'].includes(result)) throw new Error('確認結果が不正です');
+      order.deliveryUncertain = false; order.deliveryInProgress = false;
+      order.deliveryResolution = { by: interaction.user.id, result, at: new Date().toISOString() };
+      if (result === 'sent') {
+        order.state = ORDER_STATES.DELIVERED; order.reviewRequired = true;
+        order.deliveredAt = order.deliveredAt || new Date().toISOString();
+        if (!order.purchaseCountedAt) { const buyerData = getUserData(data, order.buyerId); buyerData.purchases = (Number(buyerData.purchases) || 0) + 1; order.purchaseCountedAt = new Date().toISOString(); }
+        scheduleReviewReminder(guild, order);
+      } else { order.state = ORDER_STATES.PAID; delete order.deliveryAttemptAt; }
+      order.updatedAt = new Date().toISOString(); await saveGuildData(guild);
+      await sendLog(guild, `🛠️ 納品結果を目視確認 | **${order.id}** | ${result} | 管理者: <@${interaction.user.id}>`);
+      if (order.channelId) { try { const ch = await guild.channels.fetch(order.channelId); await ch.send({ content: '管理者による納品結果の確認が完了しました。', embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) }); } catch {} }
+      await interaction.reply({ content: result === 'sent' ? '✅ 納品済みとして復旧しました。' : '✅ 未送信として復旧しました。購入者が受け取りボタンから再送できます。', flags: MessageFlags.Ephemeral }); return;
+    }
     if (cmd === '実績') {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       await sendAchievement(interaction.channel, interaction.user, null, 'manual');
@@ -1680,7 +1886,7 @@ client.on(Events.InteractionCreate, async interaction => {
             '**【取引の流れ】**\n' +
             '① 買い手がチケットを作成 → ② オーナーが受付\n' +
             '③ 売り手がオーナーへメアド・パス・ログアウト動画・削除動画を提出\n' +
-            '④ Botが内容を確認 → ⑤ 買い手から売り手へ送金 → ⑥ オーナーから引き渡し',
+            '④ スタッフが内容を確認 → ⑤ 買い手から売り手へ送金 → ⑥ オーナーから引き渡し',
           color: 0xE67E22,
           btnLabel: '🤝 仲介チケットを作成（買い手用）',
           btnStyle: ButtonStyle.Primary,
@@ -1903,6 +2109,7 @@ client.on(Events.InteractionCreate, async interaction => {
           await interaction.reply({ content: '⚠️ 削除する `自販機` を選択してください。', flags: MessageFlags.Ephemeral });
           return;
         }
+        if (Object.values(data.orders).some(o => o.machineId === machineId && [ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW, ORDER_STATES.PAID].includes(o.state))) { await interaction.reply({ content: '❌ 未完了注文のある自販機は削除できません。', flags: MessageFlags.Ephemeral }); return; }
         const mName = data.machines[machineId].name;
         delete data.machines[machineId];
         await saveGuildData(guild);
@@ -1912,9 +2119,10 @@ client.on(Events.InteractionCreate, async interaction => {
 
       if (deleteItemName) {
         let deleted = false;
-        for (const m of Object.values(data.machines)) {
+        for (const m of (machineId ? [data.machines[machineId]].filter(Boolean) : Object.values(data.machines))) {
           const matchedItem = m.items && Object.values(m.items).find(item => item.name === deleteItemName);
           if (matchedItem) {
+            if (Object.values(data.orders).some(o => o.machineId === m.id && o.itemId === matchedItem.id && [ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW, ORDER_STATES.PAID].includes(o.state))) { await interaction.reply({ content: '❌ 未完了注文のある商品は削除できません。', flags: MessageFlags.Ephemeral }); return; }
             const deletedName = matchedItem.name;
             delete m.items[matchedItem.id];
             await saveGuildData(guild);
@@ -2069,7 +2277,9 @@ client.on(Events.InteractionCreate, async interaction => {
       const buyerData = getUserData(data, interaction.user.id);
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
+      if (!isItemAvailable(item)) { await interaction.editReply({ content: '❌ 売り切れました。' }); return; }
       const reservedContent = item.infinite ? item.stocks[0] : item.stocks.shift();
+      if (!String(reservedContent ?? '')) throw new Error('納品データが空です');
       const vipRate = data.config.vipRoleId && buyerData.purchases >= (data.config.vipThreshold || 10) ? Number(data.config.vipDiscountRate || 0) : 0;
       const vipDiscount = Math.floor(item.price * Math.min(100, Math.max(0, vipRate)) / 100);
       const orderId = nextOrderNumber(data);
@@ -2077,7 +2287,7 @@ client.on(Events.InteractionCreate, async interaction => {
         id: orderId, buyerId: interaction.user.id, productName: item.name, amount: item.price - vipDiscount,
         machineId, itemId, infinite: Boolean(item.infinite), reservedContent,
         guildId: guild.id, channelId: null,
-        state: item.price === 0 ? ORDER_STATES.PAID : ORDER_STATES.WAITING_PAYMENT, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        state: item.price - vipDiscount === 0 ? ORDER_STATES.PAID : ORDER_STATES.WAITING_PAYMENT, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
         discount: vipDiscount, couponCode: null, responseStartedAt: null, responseCompletedAt: null,
         reservationExpiresAt: new Date(Date.now() + RESERVATION_TIMEOUT_MS).toISOString(), stockReturned: false,
       };
@@ -2098,12 +2308,17 @@ client.on(Events.InteractionCreate, async interaction => {
         });
       }
 
-      const ch = await guild.channels.create({
-        name: `購入-${interaction.user.username}`.slice(0, 30),
-        type: ChannelType.GuildText,
-        topic: `vending:${orderId}:${machineId}:${itemId}:${interaction.user.id}`,
-        permissionOverwrites: overwrites,
-      });
+      let ch;
+      try {
+        ch = await guild.channels.create({
+          name: `購入-${interaction.user.username}`.slice(0, 30), type: ChannelType.GuildText,
+          topic: `vending:${orderId}:${machineId}:${itemId}:${interaction.user.id}`, permissionOverwrites: overwrites,
+        });
+      } catch (error) {
+        order.state = ORDER_STATES.CANCELLED; order.cancelReason = '購入チャンネル作成失敗';
+        clearOrderExpiry(guild.id, order.id);
+        await returnReservedStock(guild, order); await saveGuildData(guild); throw error;
+      }
       order.channelId = ch.id;
       await saveGuildData(guild);
 
@@ -2229,9 +2444,14 @@ client.on(Events.InteractionCreate, async interaction => {
       const orderId = interaction.customId.split(':')[1]; const order = getGuildData(interaction.guild?.id || '').orders?.[orderId];
       if (!order || order.buyerId !== interaction.user.id) { await interaction.reply({content:'❌ 注文が見つかりません。',flags:MessageFlags.Ephemeral}); return; }
       if (![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) { await interaction.reply({content:'❌ この注文はすでにキャンセルまたは処理済みです。新しく購入し直してください。',flags:MessageFlags.Ephemeral}); return; }
-      order.paypayUrl = interaction.fields.getTextInputValue('paypay_url').trim(); order.paypaySubmittedAt = new Date().toISOString();
+      let paypayUrl;
+      try { paypayUrl = validatePayPayUrl(interaction.fields.getTextInputValue('paypay_url')); }
+      catch { await interaction.reply({ content: '❌ 正規のPayPay送金リンク（https://pay.paypay.ne.jp/...）を入力してください。', flags: MessageFlags.Ephemeral }); return; }
+      order.paypayUrl = paypayUrl;
+      order.paypaySubmittedAt = order.paypaySubmittedAt || new Date().toISOString();
       order.state = ORDER_STATES.PAYMENT_REVIEW;
-      order.reservationExpiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+      order.reservationExpiresAt = new Date(new Date(order.paypaySubmittedAt).getTime() + 30 * 60 * 1000).toISOString();
+      scheduleOrderExpiry(interaction.guild, order);
       await saveGuildData(interaction.guild);
       const approveRow = new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払いを認証').setStyle(ButtonStyle.Success),
@@ -2250,18 +2470,29 @@ client.on(Events.InteractionCreate, async interaction => {
       const reviewParts = interaction.customId.split(':');
       const targetGuildId = reviewParts[1];
       const reviewOrderId = reviewParts[2] || null;
-      const targetGuild = client.guilds.cache.get(targetGuildId) || interaction.guild;
+      const targetGuild = client.guilds.cache.get(targetGuildId);
       if (!targetGuild) {
         await interaction.reply({ content: '❌ 対象サーバーが見つかりませんでした。', flags: MessageFlags.Ephemeral });
         return;
       }
 
       const gData = getGuildData(targetGuild.id);
+      const reviewOrder = reviewOrderId ? gData.orders?.[reviewOrderId] : null;
+      if (reviewOrderId && (!reviewOrder || reviewOrder.buyerId !== interaction.user.id || reviewOrder.state !== ORDER_STATES.DELIVERED || reviewOrder.reviewSubmittedAt)) {
+        await interaction.reply({ content: '❌ 納品済みの自分の注文のみ、1回レビューできます。', flags: MessageFlags.Ephemeral }); return;
+      }
+      if (!reviewOrder) {
+        const member = await targetGuild.members.fetch(interaction.user.id).catch(() => null);
+        if (!member) { await interaction.reply({ content: '❌ このサーバーのメンバーだけが投稿できます。', flags: MessageFlags.Ephemeral }); return; }
+      }
       if (gData.blacklist?.[interaction.user.id]) { await interaction.reply({content:'❌ 現在レビュー投稿を利用できません。',flags:MessageFlags.Ephemeral}); return; }
-      const productName = interaction.fields.getTextInputValue('rev_product').trim();
+      const productName = reviewOrder?.productName || interaction.fields.getTextInputValue('rev_product').trim();
+      if (!productName || productName.length > 256) { await interaction.reply({ content: '❌ 商品名は1〜256文字で入力してください。', flags: MessageFlags.Ephemeral }); return; }
       const ratingValues = interaction.fields.getStringSelectValues('rev_rating');
-      const rating = Math.min(5, Math.max(1, parseInt(ratingValues?.[0] || '5', 10)));
+      if (!/^[1-5]$/.test(ratingValues?.[0] || '')) { await interaction.reply({ content: '❌ 評価は1〜5で選択してください。', flags: MessageFlags.Ephemeral }); return; }
+      const rating = Number(ratingValues[0]);
       const reviewText = interaction.fields.getTextInputValue('rev_comment').trim();
+      if (!reviewText) { await interaction.reply({ content: '❌ 感想を入力してください。', flags: MessageFlags.Ephemeral }); return; }
       const uploadedFiles = interaction.fields.getUploadedFiles('rev_screenshot');
       const screenshot = uploadedFiles && uploadedFiles.size > 0 ? uploadedFiles.first() : null;
 
@@ -2271,7 +2502,7 @@ client.on(Events.InteractionCreate, async interaction => {
           postChannel = await targetGuild.channels.fetch(gData.config.achievementChannelId);
         } catch {}
       }
-      if (!postChannel && interaction.channel && interaction.guild) {
+      if (!postChannel && interaction.channel && interaction.guild?.id === targetGuild.id) {
         postChannel = interaction.channel;
       }
 
@@ -2298,9 +2529,10 @@ client.on(Events.InteractionCreate, async interaction => {
         'manual'
       );
 
-      // ④ レビュー完了時に「購入者ロール」を自動付与
+      if (reviewOrder) { reviewOrder.reviewSubmittedAt = new Date().toISOString(); await saveGuildData(targetGuild); }
+      // ④ 注文本人のレビュー完了時に「購入者ロール」を自動付与
       let buyerRoleGranted = false;
-      if (gData.config.buyerRoleId) {
+      if (reviewOrder && gData.config.buyerRoleId) {
         try {
           const member = await targetGuild.members.fetch(interaction.user.id);
           if (!member.roles.cache.has(gData.config.buyerRoleId)) {
@@ -2312,43 +2544,16 @@ client.on(Events.InteractionCreate, async interaction => {
         }
       }
 
-      const reviewOrder = reviewOrderId ? gData.orders?.[reviewOrderId] : null;
       if (reviewOrder) {
         reviewOrder.reviewSubmittedAt = new Date().toISOString();
-        if (reviewOrder.amount === 0 && reviewOrder.state === ORDER_STATES.PAID) {
-          const freeContent = String(reviewOrder.reservedContent ?? '');
-          try {
-            const buyer = await client.users.fetch(reviewOrder.buyerId);
-            await buyer.send(`🎁 無料商品「${reviewOrder.productName}」の納品データです\n\n${freeContent}`.slice(0, 2000));
-            reviewOrder.state = ORDER_STATES.DELIVERED;
-            reviewOrder.purchasedAt = new Date().toISOString();
-            reviewOrder.deliveredAt = new Date().toISOString();
-          } catch (e) {
-            console.error('無料商品DM納品失敗:', e);
-            try {
-              const orderChannel = reviewOrder.channelId ? await targetGuild.channels.fetch(reviewOrder.channelId) : null;
-              if (orderChannel?.isTextBased()) {
-                await orderChannel.send(`⚠️ <@${reviewOrder.buyerId}> さんのDMを受信できないため、こちらに納品します。\n🎁 無料商品「${reviewOrder.productName}」の納品データです\n\n${freeContent}`.slice(0, 2000));
-                reviewOrder.state = ORDER_STATES.DELIVERED;
-                reviewOrder.purchasedAt = new Date().toISOString();
-                reviewOrder.deliveredAt = new Date().toISOString();
-              } else {
-                await sendLog(targetGuild, `⚠️ 無料商品の自動納品に失敗 | 注文: ${reviewOrder.id} | ${e.message}`);
-              }
-            } catch (e2) {
-              await sendLog(targetGuild, `⚠️ 無料商品の自動納品に失敗 | 注文: ${reviewOrder.id} | ${e2.message}`);
-            }
-          }
-        }
         await saveGuildData(targetGuild);
-        if (reviewOrder.channelId) setTimeout(async () => { try { const ch=await targetGuild.channels.fetch(reviewOrder.channelId); await ch.delete('実績レビュー投稿完了'); } catch {} }, 5000);
-      } else if (interaction.channelId) {
-        try {
-          const reviewChannel = await targetGuild.channels.fetch(interaction.channelId);
-          if (reviewChannel && /^(買取|販売|質問|購入-)/.test(reviewChannel.name)) {
-            setTimeout(async () => { try { await reviewChannel.delete('実績レビュー投稿完了'); } catch {} }, 5000);
-          }
-        } catch {}
+        if (reviewOrder.channelId) setTimeout(() => withQueue(`guild:${targetGuild.id}`, async () => {
+          const current = getGuildData(targetGuild.id).orders?.[reviewOrder.id];
+          if (!current?.reviewSubmittedAt || current.state !== ORDER_STATES.DELIVERED) return;
+          const config = getGuildData(targetGuild.id).config;
+          if ([config.dbChannelId, config.logChannelId, config.achievementChannelId, config.vendingAchievementChannelId].includes(current.channelId)) return;
+          try { const ch = await targetGuild.channels.fetch(current.channelId); if (ch?.topic !== `vending:${current.id}:${current.machineId}:${current.itemId}:${current.buyerId}`) return; await ch.delete('実績レビュー投稿完了'); } catch {}
+        }).catch(console.error), 5000).unref?.();
       }
 
       await interaction.editReply({
@@ -2362,6 +2567,7 @@ client.on(Events.InteractionCreate, async interaction => {
     const data = getGuildData(guild.id);
 
     if (interaction.customId.startsWith('escrow_create_modal_')) {
+      if (isBlacklisted(data, interaction.user.id)) { await interaction.reply({ content: '❌ 現在仲介チケットを作成できません。', flags: MessageFlags.Ephemeral }); return; }
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const catId = interaction.customId.replace('escrow_create_modal_', '');
 
@@ -2390,6 +2596,7 @@ client.on(Events.InteractionCreate, async interaction => {
         } catch {}
       }
 
+      if (!sellerMember || sellerMember.user.bot || sellerMember.id === interaction.user.id) { await interaction.editReply({ content: '❌ 同じサーバーにいる、買い手と別の売り手をユーザーIDで指定してください。' }); return; }
       const overwrites = [
         { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
         {
@@ -2467,18 +2674,20 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
+      if (escrow.step !== 2 || !escrow.sellerId || interaction.channelId !== chId || interaction.user.id !== escrow.sellerId || escrow.credentialsSubmitted) { await interaction.reply({ content: '❌ この段階では売り手本人だけが提出できます。売り手未特定の場合はスタッフが確認してください。', flags: MessageFlags.Ephemeral }); return; }
       const email = interaction.fields.getTextInputValue('cred_email').trim();
       const password = interaction.fields.getTextInputValue('cred_password').trim();
       const note = (interaction.fields.getTextInputValue('cred_note') || '').trim();
       const uploadedVideos = interaction.fields.getUploadedFiles('cred_videos');
       const videoList = uploadedVideos ? [...uploadedVideos.values()] : [];
+      if (!email || !password || email.length > 900 || password.length > 900 || note.length > 900 || videoList.length !== 2) { await interaction.reply({ content: '❌ メール・パスワード（各900文字以内）と、確認動画2本を提出してください。', flags: MessageFlags.Ephemeral }); return; }
 
       escrow.credentialsSubmitted = true;
       escrow.email = email;
       escrow.password = password;
       escrow.note = note;
       escrow.videoUrls = videoList.map(v => ({ name: v.name || '動画', url: v.url }));
-      if (!escrow.sellerId) escrow.sellerId = interaction.user.id;
+      if (!escrow.sellerId) throw new Error('売り手のユーザーIDを確定してから提出してください');
       await saveGuildData(guild);
 
       try {
@@ -2501,7 +2710,7 @@ client.on(Events.InteractionCreate, async interaction => {
           const secretEmbed = new EmbedBuilder()
             .setColor(0xE67E22)
             .setTitle(`🔐 仲介アカウント情報＆動画提出（#${interaction.channel.name}）`)
-            .setDescription('内容を確認できたら、下の **「✅ 確認完了にする」** ボタンを押してください。\n（チケット側には「Botの自動確認が完了しました」と表示されます）')
+            .setDescription('内容を確認できたら、下の **「✅ 確認完了にする」** ボタンを押してください。\n（チケット側には「スタッフの確認が完了しました」と表示されます）')
             .addFields(
               { name: '売り手', value: `<@${interaction.user.id}>`, inline: true },
               { name: '買い手', value: `<@${escrow.buyerId}>`, inline: true },
@@ -2527,9 +2736,9 @@ client.on(Events.InteractionCreate, async interaction => {
         embeds: [
           new EmbedBuilder()
             .setColor(0x3498DB)
-            .setTitle('🤖 Bot自動確認中...')
+            .setTitle('スタッフ確認待ち')
             .setDescription(
-              `<@${interaction.user.id}> さんから提出されたアカウント情報・確認動画（${escrow.videoUrls.length}本）を **Botが自動で確認しています**。\n` +
+              `<@${interaction.user.id}> さんから提出されたアカウント情報・確認動画（${escrow.videoUrls.length}本）を **担当スタッフが確認します**。\n` +
               `確認が完了するまで、そのまま少々お待ちください。`
             ),
         ],
@@ -2537,7 +2746,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
       await interaction.reply({
         content: dmSent
-          ? `✅ アカウント情報・動画（${escrow.videoUrls.length}本）を受け取りました！現在Botが自動確認を行っています。`
+          ? `✅ アカウント情報・動画（${escrow.videoUrls.length}本）を受け取りました！現在スタッフの確認待ちです。`
           : `✅ アカウント情報・動画（${escrow.videoUrls.length}本）を受け取りました！（現在確認中）`,
         flags: MessageFlags.Ephemeral,
       });
@@ -2612,6 +2821,7 @@ client.on(Events.InteractionCreate, async interaction => {
     }
 
     if (interaction.customId.startsWith('vending_add_modal:')) {
+      if (!interaction.member?.permissions?.has(PermissionFlagsBits.Administrator)) { await interaction.reply({ content: '❌ 管理者専用です。', flags: MessageFlags.Ephemeral }); return; }
       const machineId = interaction.customId.split(':')[1];
       const machine = data.machines[machineId];
       if (!machine) {
@@ -2620,19 +2830,26 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       const name = interaction.fields.getTextInputValue('item_name').trim();
-      const price = Math.max(0, parseInt(interaction.fields.getTextInputValue('item_price').replace(/[^0-9]/g, ''), 10) || 0);
+      let price, maxBuy;
+      try {
+        price = parseIntegerInput(interaction.fields.getTextInputValue('item_price'));
+        maxBuy = parseIntegerInput(interaction.fields.getTextInputValue('item_desc') || '1', { min: 1, max: 100 });
+      } catch (error) { await interaction.reply({ content: `❌ ${error.message}`, flags: MessageFlags.Ephemeral }); return; }
+      if (!name || name.length > 100) { await interaction.reply({ content: '❌ 商品名は1〜100文字で入力してください。', flags: MessageFlags.Ephemeral }); return; }
       const infRaw = (interaction.fields.getTextInputValue('item_infinite') || '').trim().toLowerCase();
       const isInfinite = ['無限', '無制限', 'inf', 'infinite', 'true', '1'].includes(infRaw);
-      const maxBuy = Math.max(1, parseInt((interaction.fields.getTextInputValue('item_desc') || '1').replace(/[^0-9]/g, ''), 10) || 1);
+      // maxBuyは上で検証済みです（数量購入自体はこのBotでは未実装）。
       const rawStocks = interaction.fields.getTextInputValue('item_stocks').trim();
 
       const newStocks = isInfinite
         ? [rawStocks]
         : rawStocks.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 
+      if (!rawStocks) { await interaction.reply({ content: '❌ 納品データを入力してください。', flags: MessageFlags.Ephemeral }); return; }
       if (!machine.items) machine.items = {};
       let existing = Object.values(machine.items).find(i => i.name === name);
       if (existing) {
+        existing.disabled = false;
         existing.price = price;
         existing.infinite = isInfinite;
         existing.maxBuy = maxBuy;
@@ -2660,6 +2877,7 @@ client.on(Events.InteractionCreate, async interaction => {
     }
 
     if (interaction.customId === 'announce_modal') {
+      if (!interaction.member?.permissions?.has(PermissionFlagsBits.Administrator)) { await interaction.reply({ content: '❌ 管理者専用です。', flags: MessageFlags.Ephemeral }); return; }
       const title = interaction.fields.getTextInputValue('ann_title');
       const body = interaction.fields.getTextInputValue('ann_body');
       const colorHex = (interaction.fields.getTextInputValue('ann_color') || 'F1C40F').replace('#', '').trim();
@@ -2679,14 +2897,21 @@ client.on(Events.InteractionCreate, async interaction => {
 
   if (interaction.isButton()) {
     if (interaction.customId.startsWith('open_review_modal:')) {
-      const reviewData = getGuildData(interaction.guild?.id || '');
-      if (reviewData.blacklist?.[interaction.user.id]) { await interaction.reply({content:'❌ 現在レビュー投稿を利用できません。',flags:MessageFlags.Ephemeral}); return; }
       const parts = interaction.customId.split(':');
       const targetGuildId = parts[1];
+      const targetGuild = client.guilds.cache.get(targetGuildId);
+      if (!targetGuild || dbBlockedGuilds.has(targetGuildId)) { await interaction.reply({ content: '❌ 対象サーバーのDBを利用できません。', flags: MessageFlags.Ephemeral }); return; }
+      const reviewData = getGuildData(targetGuildId);
+      if (reviewData.blacklist?.[interaction.user.id]) { await interaction.reply({content:'❌ 現在レビュー投稿を利用できません。',flags:MessageFlags.Ephemeral}); return; }
       const expectedBuyerId = parts[2];
       const reviewOrderId = parts[4] || '';
       const orderProduct = reviewOrderId ? reviewData.orders?.[reviewOrderId]?.productName || '' : '';
-      const defaultProduct = parts[3] ? decodeURIComponent(parts[3]) : orderProduct;
+      let defaultProduct = orderProduct;
+      try { if (parts[3]) defaultProduct = decodeURIComponent(parts[3]); } catch {}
+      const order = reviewOrderId ? reviewData.orders?.[reviewOrderId] : null;
+      if (reviewOrderId && (!order || order.buyerId !== interaction.user.id || order.state !== ORDER_STATES.DELIVERED || order.reviewSubmittedAt)) {
+        await interaction.reply({ content: '❌ この注文はレビューできません。', flags: MessageFlags.Ephemeral }); return;
+      }
 
       if (expectedBuyerId && expectedBuyerId !== 'any' && interaction.user.id !== expectedBuyerId) {
         await interaction.reply({
@@ -2715,12 +2940,15 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
+      const ownerMember = await targetGuild.members.fetch(interaction.user.id).catch(() => null);
+      const currentOwnerIsStaff = ownerMember && (ownerMember.permissions.has(PermissionFlagsBits.Administrator) || (gData.config.staffRoleId && ownerMember.roles.cache.has(gData.config.staffRoleId)));
+      if (!currentOwnerIsStaff || escrow.ownerId !== interaction.user.id || escrow.step !== 2 || !escrow.credentialsSubmitted || escrow.videoUrls?.length !== 2) { await interaction.reply({ content: '❌ 担当スタッフのみ、情報提出後に確認できます。', flags: MessageFlags.Ephemeral }); return; }
       if (escrow.step >= 3) {
         await interaction.reply({ content: 'ℹ️ すでに確認完了になっています。', flags: MessageFlags.Ephemeral });
         return;
       }
 
-      escrow.step = 3;
+      escrow.step = 3; escrow.verifiedBy = interaction.user.id; escrow.verifiedAt = new Date().toISOString();
       await saveGuildData(targetGuild);
 
       try {
@@ -2737,7 +2965,7 @@ client.on(Events.InteractionCreate, async interaction => {
           embeds: [
             new EmbedBuilder()
               .setColor(0x2ECC71)
-              .setTitle('✅ Bot自動確認完了')
+              .setTitle('✅ スタッフ確認完了')
               .setDescription(
                 `アカウント情報・ログアウト動画・ゲーム削除動画の確認が完了しました！\n\n` +
                 `👉 <@${escrow.buyerId}>（買い手）は **売り手へお支払い（${escrow.priceInfo}）** を行ってください。\n` +
@@ -2783,6 +3011,7 @@ client.on(Events.InteractionCreate, async interaction => {
       const escrow = data.escrows[chId];
       if (!escrow) return;
 
+      if (escrow.step !== 1 || escrow.ownerId) { await interaction.reply({ content: '❌ この仲介はすでに受付済みです。', flags: MessageFlags.Ephemeral }); return; }
       escrow.ownerId = interaction.user.id;
       escrow.step = 2;
       await saveGuildData(guild);
@@ -2806,11 +3035,12 @@ client.on(Events.InteractionCreate, async interaction => {
       const escrow = data.escrows[chId];
       if (!escrow) return;
 
+      if (escrow.step !== 2 || escrow.credentialsSubmitted) { await interaction.reply({ content: '❌ この段階では提出できません。', flags: MessageFlags.Ephemeral }); return; }
       if (interaction.user.id === escrow.buyerId) {
         await interaction.reply({ content: '❌ このボタンは売り手専用です（買い手は押せません）。', flags: MessageFlags.Ephemeral });
         return;
       }
-      if (escrow.sellerId && interaction.user.id !== escrow.sellerId && !isStaff) {
+      if (!escrow.sellerId || interaction.user.id !== escrow.sellerId) {
         await interaction.reply({ content: '❌ この取引の売り手本人だけが提出できます。', flags: MessageFlags.Ephemeral });
         return;
       }
@@ -2833,7 +3063,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
       const videoUpload = new FileUploadBuilder()
         .setCustomId('cred_videos')
-        .setMinValues(1)
+        .setMinValues(2)
         .setMaxValues(2)
         .setRequired(true);
 
@@ -2875,7 +3105,8 @@ client.on(Events.InteractionCreate, async interaction => {
       const escrow = data.escrows[chId];
       if (!escrow) return;
 
-      if (!escrow.credentialsSubmitted) {
+      if (escrow.step !== 2 || escrow.ownerId !== interaction.user.id) { await interaction.reply({ content: '❌ 担当スタッフのみ、この段階で確認できます。', flags: MessageFlags.Ephemeral }); return; }
+      if (!escrow.credentialsSubmitted || escrow.videoUrls?.length !== 2) {
         await interaction.reply({
           content: '⚠️ まだ売り手から「メアド・パスワード＆動画」が提出されていません。先に売り手に提出してもらってください。',
           flags: MessageFlags.Ephemeral,
@@ -2883,7 +3114,7 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
-      escrow.step = 3;
+      escrow.step = 3; escrow.verifiedBy = interaction.user.id; escrow.verifiedAt = new Date().toISOString();
       await saveGuildData(guild);
 
       await interaction.update({
@@ -2895,7 +3126,7 @@ client.on(Events.InteractionCreate, async interaction => {
         embeds: [
           new EmbedBuilder()
             .setColor(0x2ECC71)
-            .setTitle('✅ Bot自動確認完了')
+            .setTitle('✅ スタッフ確認完了')
             .setDescription(
               `アカウント情報・ログアウト動画・ゲーム削除動画の確認が完了しました！\n\n` +
               `👉 <@${escrow.buyerId}>（買い手）は **売り手へお支払い（${escrow.priceInfo}）** を行ってください。\n` +
@@ -2912,7 +3143,7 @@ client.on(Events.InteractionCreate, async interaction => {
       if (!escrow) return;
 
       const isSeller = escrow.sellerId && interaction.user.id === escrow.sellerId;
-      if (!isStaff && !isSeller) {
+      if (!(isStaff && escrow.ownerId === interaction.user.id) && !isSeller) {
         await interaction.reply({
           content: '❌ 入金確認ボタンは「売り手」または「オーナー」のみ押せます。',
           flags: MessageFlags.Ephemeral,
@@ -2920,7 +3151,8 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
-      escrow.step = 4;
+      if (escrow.step !== 3) { await interaction.reply({ content: '❌ この段階では入金確認できません。', flags: MessageFlags.Ephemeral }); return; }
+      escrow.step = 4; escrow.paidConfirmedBy = interaction.user.id; escrow.paidConfirmedAt = new Date().toISOString();
       await saveGuildData(guild);
 
       await interaction.update({
@@ -2946,8 +3178,8 @@ client.on(Events.InteractionCreate, async interaction => {
       const escrow = data.escrows[chId];
       if (!escrow) return;
 
-      escrow.step = 5;
-      await saveGuildData(guild);
+      if (escrow.step !== 4 || escrow.ownerId !== interaction.user.id || escrow.deliveryAttemptedAt) { await interaction.reply({ content: '❌ 担当スタッフのみ、入金確認後に引き渡せます。', flags: MessageFlags.Ephemeral }); return; }
+      // UI更新が成功し、送信データを組み立ててから送信前マーカーを保存します。
 
       await interaction.update({
         embeds: [buildEscrowStatusEmbed(escrow)],
@@ -2970,10 +3202,24 @@ client.on(Events.InteractionCreate, async interaction => {
           { name: '補足事項', value: escrow.note || 'なし', inline: false }
         );
 
-      await interaction.channel.send({
-        content: `📦 <@${escrow.buyerId}> アカウントの引き渡しが完了しました！下のボタンから実績レビューの記入もお願いします！`,
-        embeds: [handoverEmbed],
-      });
+      escrow.deliveryAttemptedAt = new Date().toISOString();
+      await saveGuildData(guild);
+      try {
+        const buyer = await client.users.fetch(escrow.buyerId);
+        await buyer.send({ embeds: [handoverEmbed], allowedMentions: { parse: [] } });
+      } catch (error) {
+        if (Number(error.code) === 50007) { delete escrow.deliveryAttemptedAt; escrow.deliveryUncertain = false; }
+        else escrow.deliveryUncertain = true;
+        await saveGuildData(guild);
+        await interaction.channel.send({ content: '⚠️ 買い手へのDM納品に失敗しました。DM設定と送信結果をスタッフが確認してください。秘密情報はこのチャンネルに公開しません。' });
+        return;
+      }
+      escrow.step = 5; escrow.deliveredAt = new Date().toISOString();
+      await saveGuildData(guild);
+      await interaction.message.edit({ embeds: [buildEscrowStatusEmbed(escrow)], components: buildEscrowButtons(guild.id, chId, escrow) });
+      await interaction.channel.send({ content: `📦 <@${escrow.buyerId}> さんへアカウント情報をDMで引き渡しました。` });
+      escrow.email = ''; escrow.password = ''; escrow.note = ''; escrow.videoUrls = [];
+      await saveGuildData(guild);
 
       if (data.config.buyerRoleId) {
         try {
@@ -3087,6 +3333,7 @@ client.on(Events.InteractionCreate, async interaction => {
         await interaction.reply({ content: '❌ このボタンは購入した本人またはスタッフのみ押せます。', flags: MessageFlags.Ephemeral });
         return;
       }
+      if (order.deliveryUncertain) { await interaction.reply({ content: '⚠️ 前回の納品結果が不明です。スタッフがDM・チケットを確認するまで再送しません。', flags: MessageFlags.Ephemeral }); return; }
       if (order.state !== ORDER_STATES.PAID) {
         await interaction.reply({
           content: order.state === ORDER_STATES.DELIVERED
@@ -3134,9 +3381,18 @@ client.on(Events.InteractionCreate, async interaction => {
       else if (action === 'order_payment') {
         if (![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) { await interaction.reply({ content: '❌ この注文はすでに認証済み・キャンセル・処理済みです。', flags: MessageFlags.Ephemeral }); return; }
         order.state = ORDER_STATES.PAID;
+        clearOrderExpiry(guild.id, order.id);
       }
-      else if (action === 'order_cancel') { order.state = ORDER_STATES.CANCELLED; order.cancelledAt=new Date().toISOString(); await returnReservedStock(guild, order); }
-      else if (action === 'order_refund') { order.state = ORDER_STATES.REFUNDED; }
+      else if (action === 'order_cancel') {
+        if (![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW, ORDER_STATES.PAID].includes(order.state) || order.deliveryInProgress || order.deliveryUncertain) { await interaction.reply({ content: '❌ 処理済み、または納品結果の確認が必要な注文です。', flags: MessageFlags.Ephemeral }); return; }
+        order.state = ORDER_STATES.CANCELLED; order.cancelledAt=new Date().toISOString(); clearOrderExpiry(guild.id, order.id); await returnReservedStock(guild, order);
+      }
+      else if (action === 'order_refund') {
+        if (![ORDER_STATES.PAID, ORDER_STATES.DELIVERED].includes(order.state) || order.deliveryInProgress || order.deliveryUncertain) { await interaction.reply({ content: '❌ この注文を返金済みにはできません。', flags: MessageFlags.Ephemeral }); return; }
+        const undelivered = order.state === ORDER_STATES.PAID;
+        order.state = ORDER_STATES.REFUNDED; order.refundedAt = new Date().toISOString(); clearOrderExpiry(guild.id, order.id);
+        if (undelivered) await returnReservedStock(guild, order);
+      }
       else if (action === 'order_deliver') {
         if (order.state !== ORDER_STATES.PAID) { await interaction.reply({content:'❌ 先に支払いの認証を行ってください。', flags: MessageFlags.Ephemeral}); return; }
         try { await deliverOrderToBuyer(guild, order); order.state = ORDER_STATES.DELIVERED; }
@@ -3168,101 +3424,28 @@ client.on(Events.InteractionCreate, async interaction => {
     }
 
     if (interaction.customId.startsWith('vending_approve:')) {
-      if (!isStaff) {
-        await interaction.reply({ content: '❌ このボタンはスタッフのみ使用できます。', flags: MessageFlags.Ephemeral });
-        return;
-      }
-
-      const [, machineId, itemId, buyerId] = interaction.customId.split(':');
-      const machine = data.machines[machineId];
-      const item = machine?.items?.[itemId];
-
-      if (!machine || !isItemAvailable(item)) {
-        await interaction.reply({ content: '❌ この商品の在庫が0個のため納品できません。', flags: MessageFlags.Ephemeral });
-        return;
-      }
-
-      await interaction.deferReply();
-
-      const deliveredContent = item.infinite ? item.stocks[0] : item.stocks.shift();
-      if (!item.infinite) {
-        await saveGuildData(guild);
-        await refreshMachinePanels(guild, machine);
-      }
-
-      const reviewBtnRow = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId(`open_review_modal:${guild.id}:${buyerId}:${safeEncodeProductForCustomId(item.name)}`)
-          .setLabel('✍️ 実績レビューを記入する')
-          .setStyle(ButtonStyle.Success)
-      );
-
-      let dmSuccess = true;
-      try {
-        const buyerUser = await client.users.fetch(buyerId);
-        const dmEmbed = new EmbedBuilder()
-          .setColor(0x2ECC71)
-          .setTitle('🎉 ご購入ありがとうございます！（自動納品）')
-          .setDescription('📦 **納品データは以下のメッセージに送信しました**（長押しでそのままコピーできます）\nよろしければ下のボタンからレビューのご協力をお願いします！')
-          .addFields(
-            { name: 'サーバー', value: guild.name, inline: true },
-            { name: '自販機', value: machine.name, inline: true },
-            { name: '商品名', value: item.name, inline: true },
-          )
-          .setFooter({ text: '大切に保管してください' });
-
-        await buyerUser.send({ embeds: [dmEmbed], components: [reviewBtnRow] });
-        await buyerUser.send(String(deliveredContent ?? '').slice(0, 2000));
-      } catch (err) {
-        console.error('旧自販機承認DM送信失敗:', err);
-        dmSuccess = false;
-      }
-
-      const remainLabel = item.infinite ? '♾️ 無限' : `${item.stocks.length}個`;
-      if (data.config.logChannelId) {
-        try {
-          const logCh = await guild.channels.fetch(data.config.logChannelId);
-          await logCh.send({
-            content: `🧾 **自販機売上ログ** | 自販機: **${machine.name}** | 購入者: <@${buyerId}> | 商品: **${item.name}**（${item.price}円）| 残り在庫: ${remainLabel}`,
-          });
-        } catch {}
-      }
-
-      if (data.config.vendingAchievementChannelId) {
-        try {
-          const vendAchCh = await guild.channels.fetch(data.config.vendingAchievementChannelId);
-          await vendAchCh.send({
-            content: `🏪 **自販機実績** | 購入者: <@${buyerId}> | 商品: **${item.name}**（${item.price}円）`,
-          });
-          await bumpAchievementCounter(guild, vendAchCh, 'vending');
-        } catch {}
-      }
-
-      if (dmSuccess) {
-        await interaction.editReply({
-          content: `✅ <@${buyerId}> さんのDMへ **${item.name}** を自動納品しました！（残り在庫: ${remainLabel}）\n<@${buyerId}> さんは下のボタン（またはDMのボタン）から実績レビューを記入できます！`,
-          components: [reviewBtnRow],
-        });
-      } else {
-        await interaction.editReply({
-          content: `⚠️ <@${buyerId}> さんがDMを拒否しているためDM送信できませんでした。\n（納品データ: ||${deliveredContent}|| ）\n下のボタンから実績レビューを記入できます！`,
-          components: [reviewBtnRow],
-        });
-      }
+      await interaction.reply({ content: '⚠️ 旧式の納品ボタンは無効です。現在の自販機パネルから注文番号付きで購入してください。', flags: MessageFlags.Ephemeral });
       return;
     }
-
 
     if (interaction.customId === 'ticket_close_btn' || interaction.customId === 'channel_delete_btn') {
       const targetChannel = interaction.channel;
       if (!targetChannel) return;
+      if ([data.config.dbChannelId, data.config.logChannelId, data.config.achievementChannelId, data.config.vendingAchievementChannelId].includes(targetChannel.id)) { await interaction.reply({ content: '❌ 保存・ログ・実績チャンネルはチケットボタンでは削除できません。', flags: MessageFlags.Ephemeral }); return; }
       if (!canCloseTicket(interaction, data)) {
         await interaction.reply({ content: '❌ チケットを削除できるのは作成者本人またはスタッフのみです。', flags: MessageFlags.Ephemeral });
         return;
       }
 
-      // ② 未レビューの納品済み注文がある場合は購入者本人からの削除をロック
+      const escrowInChannel = data.escrows?.[targetChannel.id];
+      if (escrowInChannel && ((escrowInChannel.step >= 3 && escrowInChannel.step < 5) || escrowInChannel.deliveryUncertain)) { await interaction.reply({ content: '❌ 支払い・引き渡し処理中の仲介は削除できません。担当スタッフが納品結果を確認してください。', flags: MessageFlags.Ephemeral }); return; }
+      // 支払い確認中・納品待ちのチケットは削除しない。未払いはキャンセルして在庫を戻す。
       const orderInChannel = Object.values(data.orders || {}).find(o => o.channelId === targetChannel.id);
+      if (orderInChannel && ([ORDER_STATES.PAYMENT_REVIEW, ORDER_STATES.PAID].includes(orderInChannel.state) || orderInChannel.deliveryUncertain)) { await interaction.reply({ content: '❌ 支払い・納品の処理を完了してから閉じてください。', flags: MessageFlags.Ephemeral }); return; }
+      if (orderInChannel?.state === ORDER_STATES.WAITING_PAYMENT) {
+        orderInChannel.state = ORDER_STATES.CANCELLED; orderInChannel.cancelReason = '購入チケットを閉じたため';
+        clearOrderExpiry(guild.id, orderInChannel.id); await returnReservedStock(guild, orderInChannel); await saveGuildData(guild);
+      }
       if (
         orderInChannel &&
         orderInChannel.state === ORDER_STATES.DELIVERED &&
@@ -3318,6 +3501,6 @@ client.on(Events.InteractionCreate, async interaction => {
       }, 5000);
     }
   }
-});
+}
 
 client.login(TOKEN);
