@@ -500,9 +500,13 @@ function buildOrderComponents(order) {
     components.unshift(
       new ActionRowBuilder().addComponents(
         new ButtonBuilder()
-          .setCustomId(`order_receive:${order.id}`)
-          .setLabel('📦 商品を受け取る（購入者）')
+          .setCustomId(`order_receive_dm:${order.id}`)
+          .setLabel('📩 DMで受け取る')
           .setStyle(ButtonStyle.Success),
+        new ButtonBuilder()
+          .setCustomId(`order_receive_channel:${order.id}`)
+          .setLabel('📦 このチャンネルで受け取る')
+          .setStyle(ButtonStyle.Primary),
       ),
     );
   }
@@ -553,7 +557,7 @@ function buildOrderEmbed(order) {
     );
 }
 
-async function deliverOrderToBuyer(guild, order) {
+async function deliverOrderToBuyer(guild, order, mode = 'auto') {
   const reviewRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`open_review_modal:${guild.id}:${order.buyerId}::${order.id}`)
@@ -562,6 +566,7 @@ async function deliverOrderToBuyer(guild, order) {
   );
   const content = String(order.reservedContent ?? '');
   try {
+    if (mode === 'channel') throw new Error('注文チャンネル納品を選択');
     const buyer = await client.users.fetch(order.buyerId);
     await buyer.send({
       content: `📦 注文 **${order.id}** の納品データです\n\n${content}`.slice(0, 2000),
@@ -569,6 +574,7 @@ async function deliverOrderToBuyer(guild, order) {
     });
   } catch (err) {
     console.error('DM納品失敗:', err);
+    if (mode === 'dm') throw err;
     const orderChannel = order.channelId ? await guild.channels.fetch(order.channelId) : null;
     if (!orderChannel?.isTextBased()) throw new Error('DM送信と注文チャンネル納品の両方に失敗しました');
     await orderChannel.send({
@@ -1534,6 +1540,10 @@ client.on(Events.InteractionCreate, async interaction => {
     }
 
     if (cmd === '実績指定') {
+      if (!isStaffMember(interaction, data)) {
+        await interaction.reply({ content: '❌ /実績指定はスタッフ・管理者専用です。', flags: MessageFlags.Ephemeral });
+        return;
+      }
       const productName = interaction.options.getString('商品', true);
       const product = PRODUCTS.find(item => item.name === productName);
       if (!product) {
@@ -1543,7 +1553,7 @@ client.on(Events.InteractionCreate, async interaction => {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       await sendAchievement(interaction.channel, interaction.user, {
         productName: product.name,
-        reviewText: pick(product.reviews),
+        reviewText: await generateDynamicReview(product.name, product.reviews),
         rating: 5,
         buyerUser: interaction.user,
       }, 'manual');
@@ -3116,7 +3126,8 @@ client.on(Events.InteractionCreate, async interaction => {
       await interaction.showModal(modal); return;
     }
 
-    if (interaction.customId.startsWith('order_receive:')) {
+    if (interaction.customId.startsWith('order_receive:') || interaction.customId.startsWith('order_receive_dm:') || interaction.customId.startsWith('order_receive_channel:')) {
+      const receiveMode = interaction.customId.startsWith('order_receive_channel:') ? 'channel' : interaction.customId.startsWith('order_receive_dm:') ? 'dm' : 'auto';
       const orderId = interaction.customId.split(':')[1];
       const order = data.orders[orderId];
       if (!order) {
@@ -3138,13 +3149,13 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       try {
-        await deliverOrderToBuyer(guild, order);
+        await deliverOrderToBuyer(guild, order, receiveMode);
         order.state = ORDER_STATES.DELIVERED;
         order.updatedAt = new Date().toISOString();
         await saveGuildData(guild);
       } catch (err) {
         console.error('商品受け取り・納品エラー:', err);
-        await interaction.reply({ content: '❌ 商品の送信に失敗しました。DM設定またはスタッフへご確認ください。', flags: MessageFlags.Ephemeral });
+        await interaction.reply({ content: receiveMode === 'dm' ? '❌ DM送信に失敗しました。DiscordのDM設定を確認するか、「このチャンネルで受け取る」を選択してください。' : '❌ 商品の送信に失敗しました。スタッフへご確認ください。', flags: MessageFlags.Ephemeral });
         return;
       }
 
