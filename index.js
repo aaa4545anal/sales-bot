@@ -1343,6 +1343,10 @@ for (const guild of c.guilds.cache.values()) {
       .setName('実績自動')
       .setDescription('24時間以内（深夜1時〜朝9時を除く）にランダムで48回自動送信します'),
     new SlashCommandBuilder()
+      .setName('実績指定')
+      .setDescription('指定した商品で実績を現在のチャットへ投稿します')
+      .addStringOption(o => o.setName('商品').setDescription('実績に対応している商品').setRequired(true).setAutocomplete(true)),
+    new SlashCommandBuilder()
       .setName('実績停止')
       .setDescription('予約中の自動送信をすべて停止します'),
     new SlashCommandBuilder()
@@ -1478,7 +1482,7 @@ for (const guild of c.guilds.cache.values()) {
 
   try {
     await c.application.commands.set(commands);
-    console.log('全12個のスラッシュコマンドを登録しました');
+    console.log('全13個のスラッシュコマンドを登録しました');
   } catch (err) {
     console.error('コマンド登録エラー:', err);
   }
@@ -1493,6 +1497,14 @@ client.on(Events.InteractionCreate, async interaction => {
     const data = getGuildData(interaction.guild.id);
     const focusedOption = interaction.options.getFocused(true);
     const focused = String(focusedOption.value || '').toLowerCase();
+    if (interaction.commandName === '実績指定' && focusedOption.name === '商品') {
+      const choices = PRODUCTS
+        .filter(product => product.name.toLowerCase().includes(focused))
+        .slice(0, 25)
+        .map(product => ({ name: product.name.slice(0, 100), value: product.name }));
+      await interaction.respond(choices);
+      return;
+    }
     const machineCommands = ['自販機商品追加', '自販機設置', '自販機在庫確認', '商品画像設定'];
     if (focusedOption.name === '自販機' || machineCommands.includes(interaction.commandName) && focusedOption.name === '自販機') {
       const choices = Object.values(data.machines).filter(m => m.name.toLowerCase().includes(focused)).slice(0, 25).map(m => ({ name: `${m.name}（商品数: ${Object.keys(m.items || {}).length}件）`, value: m.id }));
@@ -1517,6 +1529,24 @@ client.on(Events.InteractionCreate, async interaction => {
     if (cmd === '実績') {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       await sendAchievement(interaction.channel, interaction.user, null, 'manual');
+      await interaction.deleteReply();
+      return;
+    }
+
+    if (cmd === '実績指定') {
+      const productName = interaction.options.getString('商品', true);
+      const product = PRODUCTS.find(item => item.name === productName);
+      if (!product) {
+        await interaction.reply({ content: '❌ /実績に対応している商品を候補から選択してください。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      await sendAchievement(interaction.channel, interaction.user, {
+        productName: product.name,
+        reviewText: pick(product.reviews),
+        rating: 5,
+        buyerUser: interaction.user,
+      }, 'manual');
       await interaction.deleteReply();
       return;
     }
