@@ -887,6 +887,17 @@ async function sendAchievement(channel, fallbackUser, custom = null, counterKind
     rating = custom.rating;
     buyerUser = custom.buyerUser || fallbackUser;
     screenshotAttachment = custom.screenshot || null;
+    if (custom.randomBuyer) {
+      try {
+        const members = await channel.guild.members.fetch();
+        const pool = [...members.values()].filter(member => !member.user.bot);
+        if (pool.length) {
+          const pickedMember = pickWithoutRecent(pool, recentBuyers, member => member.id);
+          buyerUser = pickedMember.user;
+        }
+      } catch {}
+      recentBuyers = [buyerUser.id, ...recentBuyers].slice(0, 2);
+    }
   } else {
     const p = pickWithoutRecent(PRODUCTS, recentProducts, item => item.name);
     recentProducts = [p.name, ...recentProducts].slice(0, 3);
@@ -926,7 +937,7 @@ async function sendAchievement(channel, fallbackUser, custom = null, counterKind
 
   const payload = { embeds: [embed] };
 
-  if (custom) {
+  if (custom && !custom.randomImage) {
     const avatarUrl = buyerUser.displayAvatarURL({ extension: 'png', size: 256 });
     embed.setThumbnail(avatarUrl);
 
@@ -1554,8 +1565,9 @@ client.on(Events.InteractionCreate, async interaction => {
       await sendAchievement(interaction.channel, interaction.user, {
         productName: product.name,
         reviewText: await generateDynamicReview(product.name, product.reviews),
-        rating: 5,
-        buyerUser: interaction.user,
+        rating: pick([5, 5, 5, 5, 4]),
+        randomBuyer: true,
+        randomImage: true,
       }, 'manual');
       await interaction.deleteReply();
       return;
