@@ -342,7 +342,9 @@ const REVIEW_REMINDER_MS = 30 * 60 * 1000; // 納品から30分後に未レビ�
 
 function findPendingReviewOrder(data, userId) {
   return Object.values(data.orders || {}).find(
-    o => o.buyerId === userId && o.state === ORDER_STATES.DELIVERED && o.reviewRequired && !o.reviewSubmittedAt
+    o => o.buyerId === userId &&
+      (o.state === ORDER_STATES.DELIVERED || (Number(o.amount) === 0 && o.state === ORDER_STATES.PAID)) &&
+      o.reviewRequired && !o.reviewSubmittedAt
   ) || null;
 }
 
@@ -671,26 +673,18 @@ async function applyOrderCoupon(guild, order, userId, rawCode) {
   coupon.usedCount = (Number(coupon.usedCount) || 0) + 1;
   user.couponUses[code] = (user.couponUses[code] || 0) + 1;
 
-  let freeDelivered = false;
   if (Number(order.amount) === 0) {
     order.state = ORDER_STATES.PAID;
-    try {
-      await deliverOrderToBuyer(guild, order);
-      order.state = ORDER_STATES.DELIVERED;
-      order.updatedAt = new Date().toISOString();
-      freeDelivered = true;
-    } catch (err) {
-      console.error('クーポン0円即時納品エラー:', err);
-    }
+    order.reviewRequired = true;
   }
 
   await saveGuildData(guild);
   await sendLog(
     guild,
-    `🎟️ クーポン適用 | **${order.id}** | 購入者: <@${userId}> | コード: **${code}** | ${beforeAmount.toLocaleString('ja-JP')}円 → **${order.amount.toLocaleString('ja-JP')}円**（-${discount.toLocaleString('ja-JP')}円）${Number(order.amount) === 0 ? ' [0円即納品]' : ''}`
+    `🎟️ クーポン適用 | **${order.id}** | 購入者: <@${userId}> | コード: **${code}** | ${beforeAmount.toLocaleString('ja-JP')}円 → **${order.amount.toLocaleString('ja-JP')}円**（-${discount.toLocaleString('ja-JP')}円）${Number(order.amount) === 0 ? ' [実績投稿後に自動納品]' : ''}`
   );
 
-  return { ok: true, code, beforeAmount, discount, freeDelivered };
+  return { ok: true, code, beforeAmount, discount, freeDelivered: false };
 }
 
 function buildFaqEmbed(data) {
@@ -1668,8 +1662,8 @@ client.on(Events.InteractionCreate, async interaction => {
             if (Number(order.amount) === 0) {
               await orderChannel.send({
                 content: result.freeDelivered
-                  ? `🎁 <@${order.buyerId}> クーポン **${result.code}** で **0円** になったため、先に商品をDM（受信できない場合はこのチャンネル）へお届けしました！`
-                  : `🎁 <@${order.buyerId}> クーポン **${result.code}** で **0円** になりましたが、自動送信に失敗しました。スタッフにお問い合わせください。`,
+                  ? `🎁 <@${order.buyerId}> クーポン **${result.code}** で **0円** になりました。`
+                  : `🎁 <@${order.buyerId}> クーポン **${result.code}** で **0円** になりました！\n📝 下の「✍️ 実績レビューを記入する」から実績を投稿すると、商品を自動納品します。`,
                 embeds: [buildOrderEmbed(order)],
                 components: buildOrderComponents(order),
               });
@@ -1691,7 +1685,7 @@ client.on(Events.InteractionCreate, async interaction => {
       }
       await interaction.editReply({
         content: Number(order.amount) === 0
-          ? `✅ クーポン **${result.code}** を適用しました！割引: ${result.discount.toLocaleString('ja-JP')}円 / 支払額: **0円**${result.freeDelivered ? '\n📦 そのまま商品をDM（またはチケット内）へお届けしました！' : '\n⚠️ 自動送信に失敗したため、スタッフにお問い合わせください。'}`
+          ? `✅ クーポン **${result.code}** を適用しました！割引: ${result.discount.toLocaleString('ja-JP')}円 / 支払額: **0円**\n📝 実績レビューを投稿すると、商品を自動納品します。`
           : `✅ クーポン **${result.code}** を適用しました！割引: ${result.discount.toLocaleString('ja-JP')}円 / 支払額: **${order.amount.toLocaleString('ja-JP')}円**`,
       });
       return;
@@ -2171,18 +2165,10 @@ client.on(Events.InteractionCreate, async interaction => {
 
       const isFree = Number(order.amount) === 0;
 
-      // 0円商品はレビューを待たずに先にその場で納品する
-      let freeDelivered = false;
+      // 0円商品は実績レビュー投稿後に自動納品する
       if (isFree) {
-        try {
-          await deliverOrderToBuyer(guild, order);
-          order.state = ORDER_STATES.DELIVERED;
-          order.updatedAt = new Date().toISOString();
-          await saveGuildData(guild);
-          freeDelivered = true;
-        } catch (err) {
-          console.error('無料商品即時納品エラー:', err);
-        }
+        order.reviewRequired = true;
+        await saveGuildData(guild);
       }
 
       const embed = new EmbedBuilder()
@@ -2190,9 +2176,7 @@ client.on(Events.InteractionCreate, async interaction => {
         .setTitle(isFree ? `🎁 ${machine.name} — 無料受け取り` : `🛒 ${machine.name} — お支払い手続き`)
         .setDescription(
           isFree
-            ? (freeDelivered
-                ? `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n📦 **先に商品をDM（受信できない場合はこのチャンネル）へお届けしました。**\nよければ下の **「✍️ 実績レビューを記入する」** から感想をご記入ください。\n※レビュー記入後にチケットのクローズ・購入者ロール付与・次回購入の解放が行われます。`
-                : `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n⚠️ 商品の自動送信に失敗しました。スタッフにお問い合わせください。`)
+            ? `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n📝 **先に「✍️ 実績レビューを記入する」から実績を投稿してください。**\n✅ 実績投稿が完了すると、商品をDM（受信できない場合はこのチャンネル）へ自動納品します。\n※実績投稿まで次回購入とチケット削除はできません。`
             : `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
               `注文番号 **${orderId}** を発行しました。\n` +
               `① クーポンがあれば適用 → ② PayPay URLを送信 → ③ スタッフが認証 → ④ 「📦 商品を受け取る」 → ⑤ 実績レビュー記入\n` +
@@ -2247,8 +2231,8 @@ client.on(Events.InteractionCreate, async interaction => {
             .setTitle('🎁 クーポン適用 — 無料受け取り')
             .setDescription(
               result.freeDelivered
-                ? `<@${order.buyerId}> さん、クーポン **${result.code}** の適用で **0円** になりました！\n📦 **そのまま商品をDM（受信できない場合はこのチャンネル）へお届けしました。**\nよければ下の **「✍️ 実績レビューを記入する」** から感想をご記入ください。\n※レビュー記入後に購入者ロールの付与・次回購入の解放が行われます。`
-                : `<@${order.buyerId}> さん、クーポン **${result.code}** の適用で **0円** になりました！\n⚠️ 商品の自動送信に失敗しました。スタッフにお問い合わせください。`
+                ? `<@${order.buyerId}> さん、クーポン **${result.code}** の適用で **0円** になりました！\n📝 **先に「✍️ 実績レビューを記入する」から実績を投稿してください。**\n✅ 実績投稿が完了すると、商品をDM（受信できない場合はこのチャンネル）へ自動納品します。\n※実績投稿まで次回購入とチケット削除はできません。`
+                : `<@${order.buyerId}> さん、クーポン **${result.code}** の適用で **0円** になりました！\n📝 下の「✍️ 実績レビューを記入する」から実績を投稿すると、商品を自動納品します。`
             )
             .addFields(
               { name: '注文番号', value: order.id, inline: true },
@@ -2281,7 +2265,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
       await interaction.editReply({
         content: isNowFree
-          ? `✅ クーポン **${result.code}** を適用しました！（${result.beforeAmount.toLocaleString('ja-JP')}円 → **0円**）${result.freeDelivered ? '\n📦 そのまま商品をDM（またはチケット内）へお届けしました！' : '\n⚠️ 自動送信に失敗したため、スタッフにお問い合わせください。'}`
+          ? `✅ クーポン **${result.code}** を適用しました！（${result.beforeAmount.toLocaleString('ja-JP')}円 → **0円**）\n📝 実績レビューを投稿すると、商品を自動納品します。`
           : `✅ クーポン **${result.code}** を適用しました！（${result.beforeAmount.toLocaleString('ja-JP')}円 → **${order.amount.toLocaleString('ja-JP')}円** / -${result.discount.toLocaleString('ja-JP')}円）\nそのまま「💴 PayPay URLを送る（購入者）」へ進んでください。`,
       });
       return;
@@ -3328,7 +3312,8 @@ client.on(Events.InteractionCreate, async interaction => {
       const orderInChannel = Object.values(data.orders || {}).find(o => o.channelId === targetChannel.id);
       if (
         orderInChannel &&
-        orderInChannel.state === ORDER_STATES.DELIVERED &&
+        (orderInChannel.state === ORDER_STATES.DELIVERED ||
+          (Number(orderInChannel.amount) === 0 && orderInChannel.state === ORDER_STATES.PAID)) &&
         orderInChannel.reviewRequired &&
         !orderInChannel.reviewSubmittedAt &&
         !isStaffMember(interaction, data)
