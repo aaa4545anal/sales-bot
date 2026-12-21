@@ -157,10 +157,7 @@ const PRODUCTS = [
 const pick = a => a[Math.floor(Math.random() * a.length)];
 
 function reviewTemplatesFor(productName = '') {
-  const product = PRODUCTS.find(item => item.name === productName);
-  return product?.reviews?.length
-    ? product.reviews.slice(0, 3)
-    : ['ちゃんと届いた！すぐ使えてよかったです。', '対応が早くて助かりました！', 'またお願いします！'];
+  return ['すぐに届きました', 'ちゃんと届いた！', '即対応ありがとうございます'];
 }
 
 function reviewTemplateFor(productName = '') {
@@ -514,10 +511,10 @@ function buildOrderComponents(order) {
           .setStyle(ButtonStyle.Danger),
       ),
       new ActionRowBuilder().addComponents(
-        ...reviewTemplatesFor(order.productName).map((_, index) =>
+        ...reviewTemplatesFor(order.productName).map((template, index) =>
           new ButtonBuilder()
             .setCustomId(`review_template:${order.guildId}:${order.buyerId}:${order.id}:${index}`)
-            .setLabel(`定型文${index + 1}で書く`)
+            .setLabel(`定型文${index + 1}：${template}`)
             .setStyle(ButtonStyle.Secondary)
         )
       ),
@@ -1053,6 +1050,44 @@ function buildReviewModal(guildId, defaultProductName = '', orderId = '', defaul
   );
 
   return modal;
+}
+
+async function completeReviewSubmission({ interaction, targetGuild, gData, postChannel, reviewOrderId, productName, reviewText, rating = 5 }) {
+  await sendAchievement(
+    postChannel,
+    interaction.user,
+    { productName, reviewText, rating, buyerUser: interaction.user },
+    'manual'
+  );
+
+  let buyerRoleGranted = false;
+  if (gData.config.buyerRoleId) {
+    try {
+      const member = await targetGuild.members.fetch(interaction.user.id);
+      if (!member.roles.cache.has(gData.config.buyerRoleId)) {
+        await member.roles.add(gData.config.buyerRoleId);
+        buyerRoleGranted = true;
+      }
+    } catch (err) {
+      console.error('購入者ロール自動付与失敗:', err);
+    }
+  }
+
+  const reviewOrder = reviewOrderId ? gData.orders?.[reviewOrderId] : null;
+  if (reviewOrder) {
+    reviewOrder.reviewSubmittedAt = new Date().toISOString();
+    await saveGuildData(targetGuild);
+    if (reviewOrder.channelId) {
+      setTimeout(async () => {
+        try {
+          const ch = await targetGuild.channels.fetch(reviewOrder.channelId);
+          await ch.delete('実績レビュー投稿完了');
+        } catch {}
+      }, 5000);
+    }
+  }
+
+  return buyerRoleGranted;
 }
 
 function generateActiveDelays(count) {
@@ -2796,7 +2831,38 @@ client.on(Events.InteractionCreate, async interaction => {
       const order = reviewData.orders?.[reviewOrderId];
       const productName = order?.productName || '';
       const template = reviewTemplatesFor(productName)[templateIndex] || reviewTemplateFor(productName);
-      await interaction.showModal(buildReviewModal(targetGuildId, productName, reviewOrderId, template));
+      if (order?.reviewSubmittedAt) {
+        await interaction.reply({ content: '✅ この注文の実績レビューはすでに投稿済みです。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const targetGuild = client.guilds.cache.get(targetGuildId) || interaction.guild;
+      let postChannel = null;
+      if (targetGuild?.settings?.achievementChannelId) {
+        try { postChannel = await targetGuild.channels.fetch(targetGuild.settings.achievementChannelId); } catch {}
+      }
+      if (!postChannel && reviewData.config.achievementChannelId) {
+        try { postChannel = await targetGuild.channels.fetch(reviewData.config.achievementChannelId); } catch {}
+      }
+      if (!postChannel && interaction.channel?.isTextBased()) postChannel = interaction.channel;
+      if (!postChannel) {
+        await interaction.reply({ content: '⚠️ 実績チャンネルが未設定のため投稿できません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const buyerRoleGranted = await completeReviewSubmission({
+        interaction,
+        targetGuild,
+        gData: reviewData,
+        postChannel,
+        reviewOrderId,
+        productName,
+        reviewText: template,
+        rating: 5,
+      });
+      await interaction.editReply({
+        content: `✅「${template}」で実績を投稿しました！\n📌 次回の自販機購入が利用できるようになりました。\n🗑️ 購入チャンネルは5秒後に自動削除されます。` +
+          `${buyerRoleGranted ? `\n👑 <@&${reviewData.config.buyerRoleId}> を付与しました！` : ''}`,
+      });
       return;
     }
 
