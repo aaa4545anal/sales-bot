@@ -156,6 +156,17 @@ const PRODUCTS = [
 
 const pick = a => a[Math.floor(Math.random() * a.length)];
 
+function reviewTemplatesFor(productName = '') {
+  const product = PRODUCTS.find(item => item.name === productName);
+  return product?.reviews?.length
+    ? product.reviews.slice(0, 3)
+    : ['ちゃんと届いた！すぐ使えてよかったです。', '対応が早くて助かりました！', 'またお願いします！'];
+}
+
+function reviewTemplateFor(productName = '') {
+  return reviewTemplatesFor(productName)[0];
+}
+
 // Discord Button customId の100文字制限を超えないようにエンコードする
 function safeEncodeProductForCustomId(text, maxLen = 35) {
   const s = String(text || '');
@@ -340,6 +351,7 @@ const ORDER_STATES = Object.freeze({
 const RESERVATION_TIMEOUT_MS = 15 * 60 * 1000;
 const REVIEW_REMINDER_MS = 30 * 60 * 1000; // 納品から30分後に未レビューなら1回リマインド
 const FREE_REVIEW_REMINDER_MS = 10 * 60 * 1000; // 無料商品は忘れられやすいため10分後にリマインド
+const SECOND_REVIEW_REMINDER_MS = 3 * 60 * 60 * 1000; // 未投稿時は3時間後に最後のリマインド
 
 function findPendingReviewOrder(data, userId) {
   return Object.values(data.orders || {}).find(
@@ -350,15 +362,20 @@ function findPendingReviewOrder(data, userId) {
 }
 
 function scheduleReviewReminder(guild, order) {
-  if (!order || !order.reviewRequired || order.reviewSubmittedAt || order.reviewReminderSentAt) return;
+  if (!order || !order.reviewRequired || order.reviewSubmittedAt) return;
+  const sentCount = Number(order.reviewReminderCount) || (order.reviewReminderSentAt ? 1 : 0);
+  if (sentCount >= 2) return;
   const baseTime = order.deliveredAt ? new Date(order.deliveredAt).getTime() : Date.now();
-  const targetTime = baseTime + (Number(order.amount) === 0 ? FREE_REVIEW_REMINDER_MS : REVIEW_REMINDER_MS);
+  const firstDelay = Number(order.amount) === 0 ? FREE_REVIEW_REMINDER_MS : REVIEW_REMINDER_MS;
+  const targetTime = baseTime + (sentCount === 0 ? firstDelay : SECOND_REVIEW_REMINDER_MS);
   const delay = Math.max(5000, targetTime - Date.now());
 
   setTimeout(async () => {
     const data = getGuildData(guild.id);
     const current = data.orders?.[order.id];
-    if (!current || current.state !== ORDER_STATES.DELIVERED || !current.reviewRequired || current.reviewSubmittedAt || current.reviewReminderSentAt) return;
+    if (!current || current.state !== ORDER_STATES.DELIVERED || !current.reviewRequired || current.reviewSubmittedAt) return;
+    const currentSentCount = Number(current.reviewReminderCount) || (current.reviewReminderSentAt ? 1 : 0);
+    if (currentSentCount !== sentCount || currentSentCount >= 2) return;
 
     const reviewRow = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
@@ -368,7 +385,8 @@ function scheduleReviewReminder(guild, order) {
     );
     const msgContent =
       `⏰ <@${current.buyerId}> さん、商品「**${current.productName}**」（注文: **${current.id}**）の実績レビューがまだ未記入です。\n` +
-      `下のボタンからご記入をお願いします！（記入後に購入者ロールの付与・次回購入の制限解除が行われます）`;
+      `${sentCount === 0 ? 'まず商品をお試しいただき、' : '最後のご案内です。'}下のボタンからご記入をお願いします！\n` +
+      `記入後は購入者ロールの付与・次回購入の制限解除・チャンネル自動削除が行われます。`;
 
     let sent = false;
     if (current.channelId) {
@@ -390,7 +408,9 @@ function scheduleReviewReminder(guild, order) {
 
     if (sent) {
       current.reviewReminderSentAt = new Date().toISOString();
+      current.reviewReminderCount = sentCount + 1;
       await saveGuildData(guild);
+      if (current.reviewReminderCount < 2) scheduleReviewReminder(guild, current);
     }
   }, delay).unref?.();
 }
@@ -492,6 +512,14 @@ function buildOrderComponents(order) {
           .setCustomId('ticket_close_btn')
           .setLabel('🗑️ チケットを削除')
           .setStyle(ButtonStyle.Danger),
+      ),
+      new ActionRowBuilder().addComponents(
+        ...reviewTemplatesFor(order.productName).map((_, index) =>
+          new ButtonBuilder()
+            .setCustomId(`review_template:${order.guildId}:${order.buyerId}:${order.id}:${index}`)
+            .setLabel(`定型文${index + 1}で書く`)
+            .setStyle(ButtonStyle.Secondary)
+        )
       ),
     ];
   }
@@ -962,7 +990,7 @@ async function sendAchievement(channel, fallbackUser, custom = null, counterKind
 // ==========================================
 // 5. 「実績を記入（手動）」モーダル（担当者なし）
 // ==========================================
-function buildReviewModal(guildId, defaultProductName = '', orderId = '') {
+function buildReviewModal(guildId, defaultProductName = '', orderId = '', defaultReviewText = '') {
   const modal = new ModalBuilder()
     .setCustomId(`review_submit_modal:${guildId}:${orderId}`)
     .setTitle('実績を記入（手動）');
@@ -993,9 +1021,11 @@ function buildReviewModal(guildId, defaultProductName = '', orderId = '') {
   const reviewInput = new TextInputBuilder()
     .setCustomId('rev_comment')
     .setStyle(TextInputStyle.Paragraph)
-    .setPlaceholder('例：ちゃんと届いた！最高です。')
+    .setPlaceholder('例：ちゃんと届いた！最高です。必要なら書き換えてください。')
     .setMaxLength(500)
     .setRequired(true);
+
+  reviewInput.setValue((defaultReviewText || reviewTemplateFor(defaultProductName)).slice(0, 500));
 
   const fileUpload = new FileUploadBuilder()
     .setCustomId('rev_screenshot')
@@ -2419,7 +2449,10 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       await interaction.editReply({
-        content: `✅ レビューを投稿しました！ありがとうございます！ → <#${postChannel.id}>${buyerRoleGranted ? `\n👑 <@&${gData.config.buyerRoleId}> を付与しました！` : ''}`,
+        content: `✅ 実績レビューを投稿しました！ありがとうございます！\n` +
+          `📌 次回の自販機購入が利用できるようになりました。\n` +
+          `🗑️ 購入チャンネルは5秒後に自動削除されます。 → <#${postChannel.id}>` +
+          `${buyerRoleGranted ? `\n👑 <@&${gData.config.buyerRoleId}> を付与しました！` : ''}`,
       });
       return;
     }
@@ -2745,6 +2778,28 @@ client.on(Events.InteractionCreate, async interaction => {
   }
 
   if (interaction.isButton()) {
+    if (interaction.customId.startsWith('review_template:')) {
+      const parts = interaction.customId.split(':');
+      const targetGuildId = parts[1];
+      const expectedBuyerId = parts[2];
+      const reviewOrderId = parts[3] || '';
+      const templateIndex = Number(parts[4]) || 0;
+      const reviewData = getGuildData(targetGuildId);
+      if (reviewData.blacklist?.[interaction.user.id]) {
+        await interaction.reply({ content: '❌ 現在レビュー投稿を利用できません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (interaction.user.id !== expectedBuyerId) {
+        await interaction.reply({ content: '❌ このボタンは購入した本人だけが押せます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const order = reviewData.orders?.[reviewOrderId];
+      const productName = order?.productName || '';
+      const template = reviewTemplatesFor(productName)[templateIndex] || reviewTemplateFor(productName);
+      await interaction.showModal(buildReviewModal(targetGuildId, productName, reviewOrderId, template));
+      return;
+    }
+
     if (interaction.customId.startsWith('open_review_modal:')) {
       const reviewData = getGuildData(interaction.guild?.id || '');
       if (reviewData.blacklist?.[interaction.user.id]) { await interaction.reply({content:'❌ 現在レビュー投稿を利用できません。',flags:MessageFlags.Ephemeral}); return; }
