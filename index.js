@@ -433,6 +433,10 @@ function scheduleNoReviewDeliveryRecord(guild, order) {
     if (!recordChannel?.isTextBased()) return;
 
     const buyer = await client.users.fetch(current.buyerId).catch(() => null);
+    const isVendingAchievementChannel = Boolean(
+      data.config.vendingAchievementChannelId &&
+      recordChannel.id === data.config.vendingAchievementChannelId
+    );
     const embed = new EmbedBuilder()
       .setColor(0x95A5A6)
       .setTitle('📦 自販機納品記録')
@@ -447,6 +451,7 @@ function scheduleNoReviewDeliveryRecord(guild, order) {
     if (buyer) embed.setThumbnail(buyer.displayAvatarURL({ extension: 'png', size: 256 }));
 
     await recordChannel.send({ embeds: [embed] });
+    if (isVendingAchievementChannel) await bumpAchievementCounter(guild, recordChannel, 'vending');
     current.noReviewRecordPostedAt = new Date().toISOString();
     await saveGuildData(guild);
   }, delay).unref?.();
