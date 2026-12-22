@@ -3140,22 +3140,25 @@ client.on(Events.InteractionCreate, async interaction => {
         await interaction.reply({ content: '❌ 現在は支払いURLを送信する段階ではありません。', flags: MessageFlags.Ephemeral });
         return;
       }
-      const paymentInput = new TextInputBuilder()
-        .setCustomId('escrow_payment_url')
-        .setLabel('PayPayなどの支払いURL')
-        .setPlaceholder('https://pay.paypay.ne.jp/...')
-        .setStyle(TextInputStyle.Short)
-        .setRequired(true);
-      const modal = new ModalBuilder()
-        .setCustomId(`escrow_payment_modal:${chId}`)
-        .setTitle('🔗 オーナーへ支払いURLを送信');
-      modal.addLabelComponents(
-        new LabelBuilder()
+      try {
+        const paymentInput = new TextInputBuilder()
+          .setCustomId('escrow_payment_url')
           .setLabel('支払いURL')
-          .setDescription('支払い完了後に表示されたURLを貼り付けてください。')
-          .setTextInputComponent(paymentInput),
-      );
-      await interaction.showModal(modal);
+          .setPlaceholder('https://pay.paypay.ne.jp/...')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true);
+        const modal = new ModalBuilder()
+          .setCustomId(`escrow_payment_modal:${chId}`)
+          .setTitle('支払いURLを送信');
+        // 古いdiscord.js環境でも確実に表示できる標準ActionRow形式を使用する。
+        modal.addComponents(new ActionRowBuilder().addComponents(paymentInput));
+        await interaction.showModal(modal);
+      } catch (error) {
+        console.error('仲介支払いURLモーダル表示エラー:', error);
+        if (!interaction.replied && !interaction.deferred) {
+          await interaction.reply({ content: '❌ URL入力画面を開けませんでした。Botを再起動してからもう一度お試しください。', flags: MessageFlags.Ephemeral }).catch(() => {});
+        }
+      }
       return;
     }
 
