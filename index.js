@@ -2396,6 +2396,7 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       escrow.paymentUrl = paymentUrl;
       escrow.paymentSubmittedAt = new Date().toISOString();
       escrow.paymentSubmittedBy = interaction.user.id;
@@ -2439,7 +2440,7 @@ client.on(Events.InteractionCreate, async interaction => {
         }
       } catch {}
 
-      await interaction.reply({ content: '✅ 支払いURLをオーナーへ送信しました。着金確認後、オーナーがチケットの入金確認ボタンを押します。', flags: MessageFlags.Ephemeral });
+      await interaction.editReply({ content: '✅ 支払いURLをオーナーへ送信しました。着金確認後、オーナーがチケットの入金確認ボタンを押します。' });
       return;
     }
 
