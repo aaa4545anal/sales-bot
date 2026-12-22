@@ -1324,24 +1324,26 @@ function buildEscrowStatusEmbed(escrow) {
   const stepDescriptions = {
     1: '① 買い手がチケットを作成しました。\n👉 **仲介オーナー（スタッフ）** は下の「🙋 仲介を受け取る」ボタンを押してください。',
     2: '② オーナーが仲介を受け取りました！\n👉 **売り手** はアカウント1〜3のボタンから、**項目名・メールアドレス・パスワード** を必要な数だけ登録してください。\n👉 ログアウト動画・ゲーム削除動画も提出してください。',
-    3: '③ 🤖 Botによるアカウント情報・確認動画の自動確認が完了しました！\n👉 **買い手** は売り手へお支払い（送金）を行ってください。\n👉 着金確認後、**売り手 または オーナー** が「💴 入金確認完了」を押してください。',
-    4: '④ 売り手への入金が確認されました！\n👉 **オーナー** は「📦 買い手へアカウント情報を引き渡す」を押して買い手へアカウント情報を渡してください。',
-    5: '⑤ 買い手へのアカウント引き渡しが完了しました！\n👉 **買い手** は「✍️ 実績レビューを記入する」ボタンから感想の投稿をお願いします。',
+    3: '③ アカウント情報の確認が完了しました！\n👉 **買い手** は仲介オーナーへお支払いください。\n👉 入金確認後、**オーナー** が「💴 オーナーへの入金確認」を押します。',
+    4: '④ オーナーが入金を確認しました！\n👉 Botがチケット内に「代金を管理中」と表示します。\n👉 **オーナー** は「📦 買い手へアカウント情報を引き渡す」を押してください。',
+    5: '⑤ 買い手へDMで情報を引き渡しました！\n👉 **買い手** はログイン・情報変更後、「🔑 ログイン確認済み」を押してください。\n👉 その後、オーナーが売り手へ支払いを行います。',
+    6: '⑥ 仲介取引完了！\n👉 買い手・売り手は必要に応じて実績レビューを投稿してください。',
   };
 
   const stepTitles = {
-    1: 'STEP 1 / 5：オーナー受付待ち',
-    2: 'STEP 2 / 5：売り手の情報＆動画提出待ち',
-    3: 'STEP 3 / 5：買い手 → 売り手へお支払い待ち',
-    4: 'STEP 4 / 5：オーナー → 買い手へ引き渡し待ち',
-    5: 'STEP 5 / 5：仲介取引完了！',
+    1: 'STEP 1 / 6：オーナー受付待ち',
+    2: 'STEP 2 / 6：売り手の情報＆動画提出待ち',
+    3: 'STEP 3 / 6：買い手 → オーナーへお支払い待ち',
+    4: 'STEP 4 / 6：オーナー入金確認済み・引き渡し待ち',
+    5: 'STEP 5 / 6：買い手ログイン確認待ち',
+    6: 'STEP 6 / 6：売り手への支払い完了',
   };
 
   const videoCount = Array.isArray(escrow.videoUrls) ? escrow.videoUrls.length : 0;
   const credentialCount = getEscrowCredentials(escrow).length;
 
   return new EmbedBuilder()
-    .setColor(escrow.step === 5 ? 0x2ECC71 : 0xF1C40F)
+    .setColor(escrow.step >= 6 ? 0x2ECC71 : 0xF1C40F)
     .setTitle(`🤝 仲介チケット — ${stepTitles[escrow.step]}`)
     .setDescription(stepDescriptions[escrow.step])
     .addFields(
@@ -1388,7 +1390,7 @@ function buildEscrowButtons(guildId, channelId, escrow) {
     row1.addComponents(
       new ButtonBuilder()
         .setCustomId(`escrow_confirm_paid:${channelId}`)
-        .setLabel('💴 売り手への入金確認完了（売り手/オーナー）')
+        .setLabel('💴 オーナーへの入金確認（オーナー用）')
         .setStyle(ButtonStyle.Success)
     );
   } else if (escrow.step === 4) {
@@ -1399,6 +1401,17 @@ function buildEscrowButtons(guildId, channelId, escrow) {
         .setStyle(ButtonStyle.Success)
     );
   } else if (escrow.step === 5) {
+    row1.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`escrow_buyer_confirm:${channelId}`)
+        .setLabel('🔑 ログイン確認済み（買い手用）')
+        .setStyle(ButtonStyle.Success),
+      new ButtonBuilder()
+        .setCustomId(`escrow_release:${channelId}`)
+        .setLabel('💸 売り手への支払い完了（オーナー用）')
+        .setStyle(ButtonStyle.Primary),
+    );
+  } else if (escrow.step === 6) {
     row1.addComponents(
       new ButtonBuilder()
         .setCustomId(`open_review_modal:${guildId}:${escrow.buyerId}:${safeEncodeProductForCustomId(escrow.itemName)}`)
@@ -3010,8 +3023,8 @@ client.on(Events.InteractionCreate, async interaction => {
               .setTitle('✅ Bot自動確認完了')
               .setDescription(
                 `アカウント情報・ログアウト動画・ゲーム削除動画の確認が完了しました！\n\n` +
-                `👉 <@${escrow.buyerId}>（買い手）は **売り手へお支払い（${escrow.priceInfo}）** を行ってください。\n` +
-                `着金が確認できたら、売り手またはオーナーが **「💴 売り手への入金確認完了」** を押してください。`
+                `👉 <@${escrow.buyerId}>（買い手）は **仲介オーナーへお支払い（${escrow.priceInfo}）** を行ってください。\n` +
+                `着金後、オーナーが **「💴 オーナーへの入金確認」** を押すと、Botが代金を預かっている状態として記録します。`
               ),
           ],
         });
@@ -3149,42 +3162,7 @@ client.on(Events.InteractionCreate, async interaction => {
     }
 
     if (interaction.customId.startsWith('escrow_verify_media:')) {
-      if (!isStaff) {
-        await interaction.reply({ content: '❌ このボタンはオーナー（スタッフ）のみ実行できます。', flags: MessageFlags.Ephemeral });
-        return;
-      }
-      const chId = interaction.customId.split(':')[1];
-      const escrow = data.escrows[chId];
-      if (!escrow) return;
-
-      if (!escrow.credentialsSubmitted) {
-        await interaction.reply({
-          content: '⚠️ まだ売り手から「メアド・パスワード＆動画」が提出されていません。先に売り手に提出してもらってください。',
-          flags: MessageFlags.Ephemeral,
-        });
-        return;
-      }
-
-      escrow.step = 3;
-      await saveGuildData(guild);
-
-      await interaction.update({
-        embeds: [buildEscrowStatusEmbed(escrow)],
-        components: buildEscrowButtons(guild.id, chId, escrow),
-      });
-
-      await interaction.channel.send({
-        embeds: [
-          new EmbedBuilder()
-            .setColor(0x2ECC71)
-            .setTitle('✅ Bot自動確認完了')
-            .setDescription(
-              `アカウント情報・ログアウト動画・ゲーム削除動画の確認が完了しました！\n\n` +
-              `👉 <@${escrow.buyerId}>（買い手）は **売り手へお支払い（${escrow.priceInfo}）** を行ってください。\n` +
-              `着金が確認できたら、売り手またはオーナーが **「💴 売り手への入金確認完了」** を押してください。`
-            ),
-        ],
-      });
+      await interaction.reply({ content: 'ℹ️ この確認ボタンは旧形式です。現在は売り手情報の提出後、自動的に入金待ちへ進みます。', flags: MessageFlags.Ephemeral });
       return;
     }
 
@@ -3193,15 +3171,22 @@ client.on(Events.InteractionCreate, async interaction => {
       const escrow = data.escrows[chId];
       if (!escrow) return;
 
-      const isSeller = escrow.sellerId && interaction.user.id === escrow.sellerId;
-      if (!isStaff && !isSeller) {
+      const isOwner = escrow.ownerId && interaction.user.id === escrow.ownerId;
+      if (!isStaff && !isOwner) {
         await interaction.reply({
-          content: '❌ 入金確認ボタンは「売り手」または「オーナー」のみ押せます。',
+          content: '❌ オーナーへの入金確認は仲介オーナーまたはスタッフのみ押せます。',
           flags: MessageFlags.Ephemeral,
         });
         return;
       }
 
+      if (escrow.step !== 3) {
+        await interaction.reply({ content: '⚠️ 現在はオーナーへの入金確認を行う段階ではありません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      escrow.depositConfirmedAt = new Date().toISOString();
+      escrow.depositConfirmedBy = interaction.user.id;
       escrow.step = 4;
       await saveGuildData(guild);
 
@@ -3213,7 +3198,8 @@ client.on(Events.InteractionCreate, async interaction => {
       const ownerPing = escrow.ownerId ? `<@${escrow.ownerId}>` : 'オーナー';
       await interaction.channel.send({
         content:
-          `💴 売り手への入金が確認されました！\n` +
+          `💴 オーナーへの入金が確認されました！\n` +
+          `✅ 仲介オーナーが取引代金（${escrow.priceInfo}）を預かっている状態です。ご安心ください。\n` +
           `👉 ${ownerPing} は **「📦 買い手へアカウント情報を引き渡す」** ボタンを押して、買い手へアカウント情報を渡してください。`,
       });
       return;
@@ -3228,6 +3214,41 @@ client.on(Events.InteractionCreate, async interaction => {
       const escrow = data.escrows[chId];
       if (!escrow) return;
 
+      if (escrow.step !== 4) {
+        await interaction.reply({ content: '⚠️ 現在はアカウント情報を引き渡す段階ではありません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      const credentials = getEscrowCredentials(escrow);
+      const cleanSecret = (value) => String(value || '未登録').replace(/```/g, '` ` `');
+      const credentialText = credentials.length > 0
+        ? credentials.map((credential, idx) =>
+            `【アカウント${credential.slotIndex + 1}：${credential.label || '名称未設定'}】\n` +
+            `メールアドレス / ログインID\n\`\`\`${cleanSecret(credential.email)}\`\`\`\n` +
+            `パスワード\n\`\`\`${cleanSecret(credential.password)}\`\`\``
+          ).join('\n\n')
+        : '登録されたアカウント情報はありません。';
+
+      let buyer;
+      try {
+        buyer = await client.users.fetch(escrow.buyerId);
+        await buyer.send({
+          content: `🤝 仲介「${escrow.itemName}」のアカウント情報です。\n\n${credentialText}\n\nログイン後、メールアドレス・パスワード等を必ず変更してください。変更が完了したら、チケットの「🔑 ログイン確認済み」を押してください。`,
+        });
+      } catch {
+        await interaction.reply({ content: '❌ 買い手へDMを送信できませんでした。買い手のDM受信設定を確認してから再実行してください。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      if (escrow.sellerId) {
+        try {
+          const seller = await client.users.fetch(escrow.sellerId);
+          await seller.send(`✅ 仲介「${escrow.itemName}」のアカウント情報を買い手へDMで共有しました。買い手がログイン・情報変更を確認した後、オーナーが支払いを行います。`);
+        } catch {}
+      }
+
+      escrow.buyerDeliverySentAt = new Date().toISOString();
+      escrow.buyerDeliverySentBy = interaction.user.id;
       escrow.step = 5;
       await saveGuildData(guild);
 
@@ -3236,43 +3257,78 @@ client.on(Events.InteractionCreate, async interaction => {
         components: buildEscrowButtons(guild.id, chId, escrow),
       });
 
-      const videoLinksText =
-        Array.isArray(escrow.videoUrls) && escrow.videoUrls.length > 0
-          ? escrow.videoUrls.map((v, idx) => `${idx + 1}. [${v.name}](${v.url})`).join('\n')
-          : 'オーナー確認済み';
-      const credentialFields = getEscrowCredentials(escrow).map((credential, idx) => ({
-        name: `アカウント${credential.slotIndex + 1}：${credential.label || '名称未設定'}`,
-        value: `メールアドレス / ログインID: \`${credential.email || '未登録'}\`\nパスワード: \`${credential.password || '未登録'}\``,
-        inline: false,
-      }));
-
-      const handoverEmbed = new EmbedBuilder()
-        .setColor(0x2ECC71)
-        .setTitle('🎉 仲介完了 — アカウント情報引き渡し')
-        .setDescription(`<@${escrow.buyerId}> さんへアカウント情報をお渡しします。ログイン確認後、パスワード等の変更を行ってください。`)
-        .addFields(
-          ...(credentialFields.length > 0 ? credentialFields : [{ name: 'アカウント情報', value: '未登録', inline: false }]),
-          { name: '確認済み動画（ログアウト・削除動画）', value: videoLinksText, inline: false },
-          { name: '補足事項', value: escrow.note || 'なし', inline: false }
-        );
-
       await interaction.channel.send({
-        content: `📦 <@${escrow.buyerId}> アカウントの引き渡しが完了しました！下のボタンから実績レビューの記入もお願いします！`,
-        embeds: [handoverEmbed],
+        content: `📦 買い手へアカウント情報をDM送信しました。公開チャンネルには秘密情報を表示していません。\n👉 買い手はログイン・情報変更後、「🔑 ログイン確認済み」を押してください。`,
       });
+      return;
+    }
 
-      if (data.config.buyerRoleId) {
+    if (interaction.customId.startsWith('escrow_buyer_confirm:')) {
+      const chId = interaction.customId.split(':')[1];
+      const escrow = data.escrows[chId];
+      if (!escrow) return;
+      if (interaction.user.id !== escrow.buyerId) {
+        await interaction.reply({ content: '❌ この確認ボタンは買い手本人のみ押せます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (escrow.step !== 5) {
+        await interaction.reply({ content: '⚠️ 現在は買い手のログイン確認を行う段階ではありません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      escrow.buyerConfirmedAt = new Date().toISOString();
+      escrow.buyerConfirmedBy = interaction.user.id;
+      await saveGuildData(guild);
+      await interaction.reply({ content: '✅ ログイン確認を記録しました。オーナーが売り手へ支払いを行った後、取引が完了します。', flags: MessageFlags.Ephemeral });
+      await interaction.channel.send({
+        content: `🔑 <@${escrow.buyerId}> がログイン確認を完了しました。\n👉 <@${escrow.ownerId || escrow.sellerId}> オーナーは実際に売り手へ支払いを行った後、「💸 売り手への支払い完了」を押してください。`,
+      });
+      return;
+    }
+
+    if (interaction.customId.startsWith('escrow_release:')) {
+      const chId = interaction.customId.split(':')[1];
+      const escrow = data.escrows[chId];
+      if (!escrow) return;
+      const isOwner = escrow.ownerId && interaction.user.id === escrow.ownerId;
+      if (!isStaff && !isOwner) {
+        await interaction.reply({ content: '❌ 売り手への支払い完了は仲介オーナーまたはスタッフのみ記録できます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (escrow.step !== 5) {
+        await interaction.reply({ content: '⚠️ 現在は売り手への支払いを記録する段階ではありません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (!escrow.buyerConfirmedAt) {
+        await interaction.reply({ content: '⚠️ 先に買い手がログイン・情報変更を確認する必要があります。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      escrow.sellerPaidAt = new Date().toISOString();
+      escrow.sellerPaidBy = interaction.user.id;
+      escrow.step = 6;
+      await saveGuildData(guild);
+
+      if (escrow.sellerId) {
         try {
-          const buyerMember = await guild.members.fetch(escrow.buyerId);
-          await buyerMember.roles.add(data.config.buyerRoleId);
+          const seller = await client.users.fetch(escrow.sellerId);
+          await seller.send(`💸 仲介「${escrow.itemName}」について、買い手のログイン確認後、オーナーが売り手への支払い完了を記録しました。`);
         } catch {}
       }
+
+      await interaction.update({
+        embeds: [buildEscrowStatusEmbed(escrow)],
+        components: buildEscrowButtons(guild.id, chId, escrow),
+      });
+      await interaction.channel.send({
+        content: `✅ 売り手への支払い完了を記録しました。仲介取引は完了です。\n（実際の送金はオーナーが手動で行い、Botは状態のみ記録します）`,
+      });
 
       if (data.config.logChannelId) {
         try {
           const logCh = await guild.channels.fetch(data.config.logChannelId);
           await logCh.send({
-            content: `🤝 **仲介取引完了ログ** | 買い手: <@${escrow.buyerId}> | 売り手: ${escrow.sellerId ? `<@${escrow.sellerId}>` : escrow.sellerRaw} | 担当: <@${interaction.user.id}> | 商品: **${escrow.itemName}**（${escrow.priceInfo}）`,
+            content: `🤝 **仲介取引完了ログ** | 買い手: <@${escrow.buyerId}> | 売り手: ${escrow.sellerId ? `<@${escrow.sellerId}>` : escrow.sellerRaw} | オーナー: <@${interaction.user.id}> | 商品: **${escrow.itemName}**（${escrow.priceInfo}）`,
           });
         } catch {}
       }
