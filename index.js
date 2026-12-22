@@ -1383,10 +1383,6 @@ function buildEscrowButtons(guildId, channelId, escrow) {
         .setCustomId(`escrow_submit_cred:${channelId}:2`)
         .setLabel('🔐 アカウント3を登録')
         .setStyle(ButtonStyle.Success),
-      new ButtonBuilder()
-        .setCustomId(`escrow_verify_media:${channelId}`)
-        .setLabel('🎬 提出・動画確認完了（オーナー用）')
-        .setStyle(ButtonStyle.Primary)
     );
   } else if (escrow.step === 3) {
     row1.addComponents(
