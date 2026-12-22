@@ -156,6 +156,21 @@ const PRODUCTS = [
 
 const pick = a => a[Math.floor(Math.random() * a.length)];
 
+const ESCROW_ACHIEVEMENT_GAMES = [
+  'バウンティ', 'ぷにぷに', 'モンスト', 'プロスピ', 'ファンパレ', 'イーフト',
+  'ブロスタ', 'ポケポケ', 'ポケモンGO', 'ゼンゼロ', '原神',
+];
+
+const ESCROW_ACHIEVEMENT_REVIEWS = [
+  'スムーズな対応でとても良かったです',
+  '丁寧に対応してもらえて安心しました',
+  '確認から引き渡しまでスムーズでした',
+  '最後まで迅速に対応していただきました',
+  '仲介の説明も分かりやすくて良かったです',
+  '買い手と売り手のやり取りも問題なく進みました',
+  '安心して取引を終えることができました',
+];
+
 function reviewTemplatesFor(productName = '') {
   return ['すぐに届きました', 'ちゃんと届いた！', '即対応ありがとうございます'];
 }
@@ -954,25 +969,33 @@ function pickWithoutRecent(list, recentList, getKey) {
 
 async function sendAchievement(channel, fallbackUser, custom = null, counterKind = 'manual') {
   let productName, reviewText, rating, buyerUser;
+  let sellerUser = null;
   let screenshotAttachment = null;
+  const escrowAchievement = custom?.achievementType === 'escrow';
 
   if (custom) {
-    productName = custom.productName;
-    reviewText = custom.reviewText;
-    rating = custom.rating;
+    productName = escrowAchievement ? pick(ESCROW_ACHIEVEMENT_GAMES) : custom.productName;
+    reviewText = escrowAchievement ? pick(ESCROW_ACHIEVEMENT_REVIEWS) : custom.reviewText;
+    rating = escrowAchievement ? 5 : custom.rating;
     buyerUser = custom.buyerUser || fallbackUser;
     screenshotAttachment = custom.screenshot || null;
-    if (custom.randomBuyer) {
+    if (custom.randomBuyer || escrowAchievement) {
       try {
         const members = await channel.guild.members.fetch();
         const pool = [...members.values()].filter(member => !member.user.bot);
         if (pool.length) {
           const pickedMember = pickWithoutRecent(pool, recentBuyers, member => member.id);
           buyerUser = pickedMember.user;
+
+          if (escrowAchievement) {
+            const sellerPool = pool.filter(member => member.id !== buyerUser.id);
+            sellerUser = (sellerPool.length > 0 ? pick(sellerPool) : pickedMember).user;
+          }
         }
       } catch {}
       recentBuyers = [buyerUser.id, ...recentBuyers].slice(0, 2);
     }
+    if (escrowAchievement && !sellerUser) sellerUser = fallbackUser;
   } else {
     const p = pickWithoutRecent(PRODUCTS, recentProducts, item => item.name);
     recentProducts = [p.name, ...recentProducts].slice(0, 3);
@@ -1001,14 +1024,24 @@ async function sendAchievement(channel, fallbackUser, custom = null, counterKind
 
   const embed = new EmbedBuilder()
     .setColor(0xF1C40F)
-    .setTitle('💰 販売実績')
+    .setTitle(escrowAchievement ? '🤝 仲介実績' : '💰 販売実績')
     .addFields(
-      { name: 'サーバー', value: channel.guild.name, inline: false },
-      { name: '購入者', value: `<@${buyerUser.id}>`, inline: false },
-      { name: '商品', value: productName, inline: false },
-      { name: 'レビュー', value: `${stars}\n${reviewText}`, inline: false },
+      ...(escrowAchievement
+        ? [
+            { name: 'サーバー', value: channel.guild.name, inline: false },
+            { name: '買い手', value: `<@${buyerUser.id}>`, inline: false },
+            { name: '売り手', value: `<@${sellerUser?.id || fallbackUser.id}>`, inline: false },
+            { name: '取引内容', value: productName, inline: false },
+            { name: '感想', value: `${stars}\n${reviewText}`, inline: false },
+          ]
+        : [
+            { name: 'サーバー', value: channel.guild.name, inline: false },
+            { name: '購入者', value: `<@${buyerUser.id}>`, inline: false },
+            { name: '商品', value: productName, inline: false },
+            { name: 'レビュー', value: `${stars}\n${reviewText}`, inline: false },
+          ])
     )
-    .setFooter({ text: `全サーバーの販売実績 | 今日 ${time}` });
+    .setFooter({ text: `全サーバーの${escrowAchievement ? '仲介' : '販売'}実績 | 今日 ${time}` });
 
   const payload = { embeds: [embed] };
 
@@ -1507,14 +1540,14 @@ for (const guild of c.guilds.cache.values()) {
   const commands = [
     new SlashCommandBuilder()
       .setName('実績')
-      .setDescription('販売実績を今すぐ1回表示します（AIレビュー生成対応）'),
+      .setDescription('販売または仲介実績を今すぐ1回表示します（AIレビュー生成対応）'),
     new SlashCommandBuilder()
       .setName('実績自動')
       .setDescription('24時間以内（深夜1時〜朝9時を除く）にランダムで48回自動送信します'),
     new SlashCommandBuilder()
       .setName('実績指定')
-      .setDescription('指定した商品で実績を現在のチャットへ投稿します')
-      .addStringOption(o => o.setName('商品').setDescription('実績に対応している商品').setRequired(true).setAutocomplete(true)),
+      .setDescription('指定した商品または仲介で実績を現在のチャットへ投稿します')
+      .addStringOption(o => o.setName('商品').setDescription('商品または仲介を選択').setRequired(true).setAutocomplete(true)),
     new SlashCommandBuilder()
       .setName('実績停止')
       .setDescription('予約中の自動送信をすべて停止します'),
@@ -1667,10 +1700,13 @@ client.on(Events.InteractionCreate, async interaction => {
     const focusedOption = interaction.options.getFocused(true);
     const focused = String(focusedOption.value || '').toLowerCase();
     if (interaction.commandName === '実績指定' && focusedOption.name === '商品') {
-      const choices = PRODUCTS
+      const escrowChoice = { name: '🤝 仲介', value: '仲介' };
+      const choices = [escrowChoice, ...PRODUCTS
         .filter(product => product.name.toLowerCase().includes(focused))
         .slice(0, 25)
-        .map(product => ({ name: product.name.slice(0, 100), value: product.name }));
+        .map(product => ({ name: product.name.slice(0, 100), value: product.name }))]
+        .filter(choice => choice.name.toLowerCase().includes(focused) || choice.value.toLowerCase().includes(focused))
+        .slice(0, 25);
       await interaction.respond(choices);
       return;
     }
@@ -1697,7 +1733,13 @@ client.on(Events.InteractionCreate, async interaction => {
 
     if (cmd === '実績') {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      await sendAchievement(interaction.channel, interaction.user, null, 'manual');
+      const useEscrowAchievement = Math.random() < 0.2;
+      await sendAchievement(
+        interaction.channel,
+        interaction.user,
+        useEscrowAchievement ? { achievementType: 'escrow', randomBuyer: true, randomImage: true } : null,
+        'manual'
+      );
       await interaction.deleteReply();
       return;
     }
@@ -1708,6 +1750,16 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
       const productName = interaction.options.getString('商品', true);
+      if (productName === '仲介') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        await sendAchievement(interaction.channel, interaction.user, {
+          achievementType: 'escrow',
+          randomBuyer: true,
+          randomImage: true,
+        }, 'manual');
+        await interaction.deleteReply();
+        return;
+      }
       const product = PRODUCTS.find(item => item.name === productName);
       if (!product) {
         await interaction.reply({ content: '❌ /実績に対応している商品を候補から選択してください。', flags: MessageFlags.Ephemeral });
