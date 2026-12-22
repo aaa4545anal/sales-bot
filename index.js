@@ -349,6 +349,7 @@ const RESERVATION_TIMEOUT_MS = 15 * 60 * 1000;
 const REVIEW_REMINDER_MS = 30 * 60 * 1000; // 納品から30分後に未レビューなら1回リマインド
 const FREE_REVIEW_REMINDER_MS = 10 * 60 * 1000; // 無料商品は忘れられやすいため10分後にリマインド
 const SECOND_REVIEW_REMINDER_MS = 3 * 60 * 60 * 1000; // 未投稿時は3時間後に最後のリマインド
+const NO_REVIEW_RECORD_MS = 12 * 60 * 60 * 1000; // 納品から12時間後にレビュー未投稿の納品記録を投稿
 
 function findPendingReviewOrder(data, userId) {
   return Object.values(data.orders || {}).find(
@@ -409,6 +410,45 @@ function scheduleReviewReminder(guild, order) {
       await saveGuildData(guild);
       if (current.reviewReminderCount < 2) scheduleReviewReminder(guild, current);
     }
+  }, delay).unref?.();
+}
+
+function scheduleNoReviewDeliveryRecord(guild, order) {
+  if (!order || !order.reviewRequired || order.reviewSubmittedAt || order.noReviewRecordPostedAt) return;
+  const baseTime = order.deliveredAt ? new Date(order.deliveredAt).getTime() : Date.now();
+  const delay = Math.max(5000, baseTime + NO_REVIEW_RECORD_MS - Date.now());
+
+  setTimeout(async () => {
+    const data = getGuildData(guild.id);
+    const current = data.orders?.[order.id];
+    if (!current || current.state !== ORDER_STATES.DELIVERED || !current.reviewRequired || current.reviewSubmittedAt || current.noReviewRecordPostedAt) return;
+
+    let recordChannel = null;
+    if (data.config.vendingAchievementChannelId) {
+      try { recordChannel = await guild.channels.fetch(data.config.vendingAchievementChannelId); } catch {}
+    }
+    if (!recordChannel?.isTextBased() && current.channelId) {
+      try { recordChannel = await guild.channels.fetch(current.channelId); } catch {}
+    }
+    if (!recordChannel?.isTextBased()) return;
+
+    const buyer = await client.users.fetch(current.buyerId).catch(() => null);
+    const embed = new EmbedBuilder()
+      .setColor(0x95A5A6)
+      .setTitle('📦 自販機納品記録')
+      .setDescription('レビュー未投稿のため、納品記録のみ自動作成されました。')
+      .addFields(
+        { name: '購入者', value: `<@${current.buyerId}>`, inline: true },
+        { name: '商品', value: String(current.productName || '不明'), inline: true },
+        { name: '注文番号', value: String(current.id), inline: true },
+        { name: '状態', value: '納品済み / レビュー未投稿', inline: false },
+      )
+      .setFooter({ text: 'この投稿は購入者のレビューではありません' });
+    if (buyer) embed.setThumbnail(buyer.displayAvatarURL({ extension: 'png', size: 256 }));
+
+    await recordChannel.send({ embeds: [embed] });
+    current.noReviewRecordPostedAt = new Date().toISOString();
+    await saveGuildData(guild);
   }, delay).unref?.();
 }
 
@@ -618,6 +658,7 @@ async function deliverOrderToBuyer(guild, order, mode = 'auto') {
   order.deliveredAt = order.deliveredAt || new Date().toISOString();
   order.reviewRequired = true; // この更新以降の納品分は実績レビュー必須
   scheduleReviewReminder(guild, order);
+  scheduleNoReviewDeliveryRecord(guild, order);
   if (data.config.vipRoleId && buyerData.purchases >= (data.config.vipThreshold || 10)) {
     try {
       const member = await guild.members.fetch(order.buyerId);
@@ -1373,12 +1414,13 @@ client.once(Events.ClientReady, async c => {
   console.log(`ログイン: ${c.user.tag} | AIレビュー生成: ${GEMINI_API_KEY ? '有効' : '未設定（定型文モード）'}`);
   await loadAllGuildData(c);
 
-  // 再起動後も未レビュー注文の30分リマインドを再予約
+  // 再起動後も未レビュー注文のリマインドと12時間記録を再予約
   for (const guild of c.guilds.cache.values()) {
     const data = getGuildData(guild.id);
     for (const order of Object.values(data.orders || {})) {
-      if (order.state === ORDER_STATES.DELIVERED && order.reviewRequired && !order.reviewSubmittedAt && !order.reviewReminderSentAt) {
-        scheduleReviewReminder(guild, order);
+      if (order.state === ORDER_STATES.DELIVERED && order.reviewRequired && !order.reviewSubmittedAt) {
+        if (!order.reviewReminderSentAt || Number(order.reviewReminderCount) < 2) scheduleReviewReminder(guild, order);
+        scheduleNoReviewDeliveryRecord(guild, order);
       }
     }
   }
