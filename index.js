@@ -1307,10 +1307,23 @@ function buildTicketModal(categoryType, parentCategoryId = 'none') {
   return modal;
 }
 
+function getEscrowCredentials(escrow) {
+  if (Array.isArray(escrow.credentials) && escrow.credentials.length > 0) {
+    return escrow.credentials
+      .map((credential, slotIndex) => credential ? { ...credential, slotIndex } : null)
+      .filter(Boolean)
+      .slice(0, 3);
+  }
+  if (escrow.email || escrow.password) {
+    return [{ slotIndex: 0, label: 'メインアカウント', email: escrow.email || '', password: escrow.password || '' }];
+  }
+  return [];
+}
+
 function buildEscrowStatusEmbed(escrow) {
   const stepDescriptions = {
     1: '① 買い手がチケットを作成しました。\n👉 **仲介オーナー（スタッフ）** は下の「🙋 仲介を受け取る」ボタンを押してください。',
-    2: '② オーナーが仲介を受け取りました！\n👉 **売り手** は下の「🔐 メアド・パス＆動画2本を提出」から、**メアド・パスワード・ログアウト動画・ゲーム削除動画** を提出してください。\n🤖 提出後、Botが内容を自動で確認します。',
+    2: '② オーナーが仲介を受け取りました！\n👉 **売り手** はアカウント1〜3のボタンから、**項目名・メールアドレス・パスワード** を必要な数だけ登録してください。\n👉 ログアウト動画・ゲーム削除動画も提出してください。',
     3: '③ 🤖 Botによるアカウント情報・確認動画の自動確認が完了しました！\n👉 **買い手** は売り手へお支払い（送金）を行ってください。\n👉 着金確認後、**売り手 または オーナー** が「💴 入金確認完了」を押してください。',
     4: '④ 売り手への入金が確認されました！\n👉 **オーナー** は「📦 買い手へアカウント情報を引き渡す」を押して買い手へアカウント情報を渡してください。',
     5: '⑤ 買い手へのアカウント引き渡しが完了しました！\n👉 **買い手** は「✍️ 実績レビューを記入する」ボタンから感想の投稿をお願いします。',
@@ -1325,6 +1338,7 @@ function buildEscrowStatusEmbed(escrow) {
   };
 
   const videoCount = Array.isArray(escrow.videoUrls) ? escrow.videoUrls.length : 0;
+  const credentialCount = getEscrowCredentials(escrow).length;
 
   return new EmbedBuilder()
     .setColor(escrow.step === 5 ? 0x2ECC71 : 0xF1C40F)
@@ -1338,7 +1352,7 @@ function buildEscrowStatusEmbed(escrow) {
       { name: '💰 金額・支払方法', value: escrow.priceInfo, inline: true },
       {
         name: '📋 提出状況',
-        value: `メアド・パス: ${escrow.credentialsSubmitted ? '✅ 提出済み（Bot確認対象）' : '⬜ 未提出'} / 提出動画: **${videoCount}本**`,
+        value: `アカウント情報: **${credentialCount}/3件** ${credentialCount > 0 ? '✅' : '⬜'} / 提出動画: **${videoCount}本**`,
         inline: false,
       }
     )
@@ -1358,8 +1372,16 @@ function buildEscrowButtons(guildId, channelId, escrow) {
   } else if (escrow.step === 2) {
     row1.addComponents(
       new ButtonBuilder()
-        .setCustomId(`escrow_submit_cred:${channelId}`)
-        .setLabel('🔐 メアド・パス＆動画2本を提出（売り手用）')
+        .setCustomId(`escrow_submit_cred:${channelId}:0`)
+        .setLabel('🔐 アカウント1を登録')
+        .setStyle(ButtonStyle.Success),
+      new ButtonBuilder()
+        .setCustomId(`escrow_submit_cred:${channelId}:1`)
+        .setLabel('🔐 アカウント2を登録')
+        .setStyle(ButtonStyle.Success),
+      new ButtonBuilder()
+        .setCustomId(`escrow_submit_cred:${channelId}:2`)
+        .setLabel('🔐 アカウント3を登録')
         .setStyle(ButtonStyle.Success),
       new ButtonBuilder()
         .setCustomId(`escrow_verify_media:${channelId}`)
@@ -2618,6 +2640,7 @@ client.on(Events.InteractionCreate, async interaction => {
         priceInfo,
         step: 1,
         credentialsSubmitted: false,
+        credentials: [],
         email: '',
         password: '',
         note: '',
@@ -2642,22 +2665,33 @@ client.on(Events.InteractionCreate, async interaction => {
     }
 
     if (interaction.customId.startsWith('escrow_cred_modal:')) {
-      const chId = interaction.customId.split(':')[1];
+      const credModalParts = interaction.customId.split(':');
+      const chId = credModalParts[1];
+      const slotIndex = Math.min(2, Math.max(0, Number(credModalParts[2] || 0)));
       const escrow = data.escrows[chId];
       if (!escrow) {
         await interaction.reply({ content: '❌ 仲介データが見つかりません。', flags: MessageFlags.Ephemeral });
         return;
       }
 
+      const label = interaction.fields.getTextInputValue('cred_label').trim();
       const email = interaction.fields.getTextInputValue('cred_email').trim();
       const password = interaction.fields.getTextInputValue('cred_password').trim();
       const note = (interaction.fields.getTextInputValue('cred_note') || '').trim();
       const uploadedVideos = interaction.fields.getUploadedFiles('cred_videos');
       const videoList = uploadedVideos ? [...uploadedVideos.values()] : [];
 
-      escrow.credentialsSubmitted = true;
-      escrow.email = email;
-      escrow.password = password;
+      if (!Array.isArray(escrow.credentials)) {
+        escrow.credentials = escrow.email || escrow.password
+          ? [{ label: 'メインアカウント', email: escrow.email || '', password: escrow.password || '' }]
+          : [];
+      }
+      escrow.credentials[slotIndex] = { label, email, password };
+      escrow.credentials = escrow.credentials.slice(0, 3);
+      const primaryCredential = escrow.credentials[0] || { email: '', password: '' };
+      escrow.credentialsSubmitted = escrow.credentials.some(Boolean);
+      escrow.email = primaryCredential.email || '';
+      escrow.password = primaryCredential.password || '';
       escrow.note = note;
       escrow.videoUrls = videoList.map(v => ({ name: v.name || '動画', url: v.url }));
       if (!escrow.sellerId) escrow.sellerId = interaction.user.id;
@@ -2699,8 +2733,13 @@ client.on(Events.InteractionCreate, async interaction => {
           );
 
           await ownerUser.send({ embeds: [secretEmbed], components: [confirmRow] });
-          await ownerUser.send(email);
-          await ownerUser.send(password);
+          for (const credential of getEscrowCredentials(escrow)) {
+            await ownerUser.send(
+              `🔐 アカウント${credential.slotIndex + 1}（${credential.label || '名称未設定'}）\n` +
+              `メールアドレス / ログインID: ${credential.email}\n` +
+              `パスワード: ${credential.password}`
+            );
+          }
           dmSent = true;
         } catch {}
       }
@@ -3037,7 +3076,9 @@ client.on(Events.InteractionCreate, async interaction => {
     }
 
     if (interaction.customId.startsWith('escrow_submit_cred:')) {
-      const chId = interaction.customId.split(':')[1];
+      const credParts = interaction.customId.split(':');
+      const chId = credParts[1];
+      const slotIndex = Math.min(2, Math.max(0, Number(credParts[2] || 0)));
       const escrow = data.escrows[chId];
       if (!escrow) return;
 
@@ -3051,8 +3092,14 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       const modal = new ModalBuilder()
-        .setCustomId(`escrow_cred_modal:${chId}`)
-        .setTitle('🔐 オーナーへ情報＆動画提出');
+        .setCustomId(`escrow_cred_modal:${chId}:${slotIndex}`)
+        .setTitle(`🔐 アカウント${slotIndex + 1}を登録`);
+
+      const labelInput = new TextInputBuilder()
+        .setCustomId('cred_label')
+        .setStyle(TextInputStyle.Short)
+        .setPlaceholder('例: メイン / Google連携 / ゲーム用')
+        .setRequired(true);
 
       const emailInput = new TextInputBuilder()
         .setCustomId('cred_email')
@@ -3068,9 +3115,9 @@ client.on(Events.InteractionCreate, async interaction => {
 
       const videoUpload = new FileUploadBuilder()
         .setCustomId('cred_videos')
-        .setMinValues(1)
+        .setMinValues(slotIndex === 0 ? 1 : 0)
         .setMaxValues(2)
-        .setRequired(true);
+        .setRequired(slotIndex === 0);
 
       const noteInput = new TextInputBuilder()
         .setCustomId('cred_note')
@@ -3080,6 +3127,10 @@ client.on(Events.InteractionCreate, async interaction => {
 
       modal.addLabelComponents(
         new LabelBuilder()
+          .setLabel('この情報の項目名')
+          .setDescription('買い手に表示するアカウント情報の名前を入力してください。')
+          .setTextInputComponent(labelInput),
+        new LabelBuilder()
           .setLabel('引き継ぎ用メールアドレス / ログインID')
           .setDescription('アカウントのログインIDまたはメールアドレスを入力してください。')
           .setTextInputComponent(emailInput),
@@ -3088,8 +3139,8 @@ client.on(Events.InteractionCreate, async interaction => {
           .setDescription('ログインパスワードを入力してください。')
           .setTextInputComponent(passInput),
         new LabelBuilder()
-          .setLabel('ログアウト動画・ゲーム削除動画（最大2本）')
-          .setDescription('①ゲームからのログアウト動画 と ②アプリ削除動画 を選択してください。')
+          .setLabel(`ログアウト動画・ゲーム削除動画（最大2本${slotIndex === 0 ? '' : '・任意'}）`)
+          .setDescription(slotIndex === 0 ? '①ゲームからのログアウト動画 と ②アプリ削除動画 を選択してください。' : 'アカウント共通の動画を追加・更新する場合だけ選択してください。')
           .setFileUploadComponent(videoUpload),
         new LabelBuilder()
           .setLabel('引き継ぎ補足（任意）')
@@ -3193,14 +3244,18 @@ client.on(Events.InteractionCreate, async interaction => {
         Array.isArray(escrow.videoUrls) && escrow.videoUrls.length > 0
           ? escrow.videoUrls.map((v, idx) => `${idx + 1}. [${v.name}](${v.url})`).join('\n')
           : 'オーナー確認済み';
+      const credentialFields = getEscrowCredentials(escrow).map((credential, idx) => ({
+        name: `アカウント${credential.slotIndex + 1}：${credential.label || '名称未設定'}`,
+        value: `メールアドレス / ログインID: \`${credential.email || '未登録'}\`\nパスワード: \`${credential.password || '未登録'}\``,
+        inline: false,
+      }));
 
       const handoverEmbed = new EmbedBuilder()
         .setColor(0x2ECC71)
         .setTitle('🎉 仲介完了 — アカウント情報引き渡し')
         .setDescription(`<@${escrow.buyerId}> さんへアカウント情報をお渡しします。ログイン確認後、パスワード等の変更を行ってください。`)
         .addFields(
-          { name: 'メールアドレス / ログインID', value: `\`\`\`${escrow.email}\`\`\``, inline: false },
-          { name: 'パスワード', value: `\`\`\`${escrow.password}\`\`\``, inline: false },
+          ...(credentialFields.length > 0 ? credentialFields : [{ name: 'アカウント情報', value: '未登録', inline: false }]),
           { name: '確認済み動画（ログアウト・削除動画）', value: videoLinksText, inline: false },
           { name: '補足事項', value: escrow.note || 'なし', inline: false }
         );
