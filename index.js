@@ -1352,6 +1352,7 @@ function buildEscrowStatusEmbed(escrow) {
       { name: '👑 担当オーナー', value: escrow.ownerId ? `<@${escrow.ownerId}>` : '未割当', inline: true },
       { name: '📦 取引内容', value: escrow.itemName, inline: true },
       { name: '💰 金額・支払方法', value: escrow.priceInfo, inline: true },
+      { name: '🔗 支払いURL', value: escrow.paymentUrl ? '✅ 買い手から送信済み（オーナー確認待ち）' : '⬜ 未送信', inline: true },
       {
         name: '📋 提出状況',
         value: `アカウント情報: **${credentialCount}/3件** ${credentialCount > 0 ? '✅' : '⬜'} / 提出動画: **${videoCount}本**`,
@@ -1388,6 +1389,10 @@ function buildEscrowButtons(guildId, channelId, escrow) {
     );
   } else if (escrow.step === 3) {
     row1.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`escrow_submit_payment:${channelId}`)
+        .setLabel('🔗 オーナーへ支払いURLを送る（買い手用）')
+        .setStyle(ButtonStyle.Primary),
       new ButtonBuilder()
         .setCustomId(`escrow_confirm_paid:${channelId}`)
         .setLabel('💴 オーナーへの入金確認（オーナー用）')
@@ -2372,6 +2377,72 @@ client.on(Events.InteractionCreate, async interaction => {
   }
 
   if (interaction.isModalSubmit()) {
+    if (interaction.customId.startsWith('escrow_payment_modal:')) {
+      const chId = interaction.customId.split(':')[1];
+      const data = getGuildData(interaction.guild?.id || '');
+      const escrow = data.escrows?.[chId];
+      if (!escrow || escrow.buyerId !== interaction.user.id) {
+        await interaction.reply({ content: '❌ 仲介チケットまたは買い手情報が見つかりません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (escrow.step !== 3) {
+        await interaction.reply({ content: '❌ 現在は支払いURLを送信する段階ではありません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      const paymentUrl = interaction.fields.getTextInputValue('escrow_payment_url').trim();
+      if (!/^https?:\/\//i.test(paymentUrl)) {
+        await interaction.reply({ content: '❌ http:// または https:// から始まるURLを入力してください。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      escrow.paymentUrl = paymentUrl;
+      escrow.paymentSubmittedAt = new Date().toISOString();
+      escrow.paymentSubmittedBy = interaction.user.id;
+      await saveGuildData(interaction.guild);
+
+      const owner = escrow.ownerId ? await client.users.fetch(escrow.ownerId).catch(() => null) : null;
+      if (owner) {
+        const ownerPaymentRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setLabel('🔗 支払いURLを開く').setStyle(ButtonStyle.Link).setURL(paymentUrl),
+        );
+        await owner.send({
+          content:
+            `💴 仲介「${escrow.itemName}」について、買い手 <@${escrow.buyerId}> から支払いURLが届きました。\n` +
+            `金額: **${escrow.priceInfo}**\n` +
+            `内容を確認して着金したら、チケットの「💴 オーナーへの入金確認」を押してください。`,
+          components: [ownerPaymentRow],
+        }).catch(() => {});
+      }
+
+      const dmAnnouncement =
+        `📣 仲介「${escrow.itemName}」の進行案内です。\n` +
+        `支払いURLがオーナーへ送信されました。アカウント情報が引き渡された後は、**買い手と売り手のDMで情報を確認し、メールアドレス・パスワード等を変更してください**。\n` +
+        `変更・ログイン確認が完了したら、チケットの「🔑 ログイン確認済み」を押してください。`;
+      for (const userId of [escrow.buyerId, escrow.sellerId].filter(Boolean)) {
+        try {
+          const user = await client.users.fetch(userId);
+          await user.send(dmAnnouncement);
+        } catch {}
+      }
+
+      try {
+        const ch = await interaction.guild.channels.fetch(chId);
+        if (ch?.isTextBased()) {
+          const panel = await ch.messages.fetch(escrow.panelMessageId).catch(() => null);
+          if (panel) await panel.edit({ embeds: [buildEscrowStatusEmbed(escrow)], components: buildEscrowButtons(interaction.guild.id, chId, escrow) });
+          await ch.send({
+            content:
+              `🔗 <@${escrow.buyerId}> が支払いURLを送信しました。オーナーの着金確認をお待ちください。\n` +
+              `📣 次の段階では、買い手と売り手がDMでアカウント情報を確認・変更してください。公開チャンネルにはパスワードを送信しないでください。`,
+          });
+        }
+      } catch {}
+
+      await interaction.reply({ content: '✅ 支払いURLをオーナーへ送信しました。着金確認後、オーナーがチケットの入金確認ボタンを押します。', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
     if (interaction.customId.startsWith('order_coupon_modal:')) {
       const orderId = interaction.customId.split(':')[1];
       const order = getGuildData(interaction.guild?.id || '').orders?.[orderId];
@@ -3056,6 +3127,36 @@ client.on(Events.InteractionCreate, async interaction => {
       (data.config.staffRoleId && interaction.member.roles.cache.has(data.config.staffRoleId));
 
     if (interaction.customId === 'dashboard_refresh') { if (!isStaff) { await interaction.reply({content:'❌ 管理者専用です。',flags:MessageFlags.Ephemeral}); return; } await interaction.update({embeds:[dashboardEmbed(guild,data)],components:[new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('dashboard_refresh').setLabel('🔄 更新').setStyle(ButtonStyle.Primary))]}); return; }
+
+    if (interaction.customId.startsWith('escrow_submit_payment:')) {
+      const chId = interaction.customId.split(':')[1];
+      const escrow = data.escrows[chId];
+      if (!escrow || interaction.user.id !== escrow.buyerId) {
+        await interaction.reply({ content: '❌ このボタンは買い手本人のみ使用できます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (escrow.step !== 3) {
+        await interaction.reply({ content: '❌ 現在は支払いURLを送信する段階ではありません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const paymentInput = new TextInputBuilder()
+        .setCustomId('escrow_payment_url')
+        .setLabel('PayPayなどの支払いURL')
+        .setPlaceholder('https://pay.paypay.ne.jp/...')
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true);
+      const modal = new ModalBuilder()
+        .setCustomId(`escrow_payment_modal:${chId}`)
+        .setTitle('🔗 オーナーへ支払いURLを送信');
+      modal.addLabelComponents(
+        new LabelBuilder()
+          .setLabel('支払いURL')
+          .setDescription('支払い完了後に表示されたURLを貼り付けてください。')
+          .setTextInputComponent(paymentInput),
+      );
+      await interaction.showModal(modal);
+      return;
+    }
 
     if (interaction.customId.startsWith('escrow_claim:')) {
       if (!isStaff) {
