@@ -2898,10 +2898,12 @@ client.on(Events.InteractionCreate, async interaction => {
 
           await ownerUser.send({ embeds: [secretEmbed], components: [confirmRow] });
           for (const credential of getEscrowCredentials(escrow)) {
+            const cleanSecret = value => String(value || '未登録').replace(/```/g, '` ` `');
             await ownerUser.send(
               `🔐 アカウント${credential.slotIndex + 1}（${credential.label || '名称未設定'}）\n` +
-              `メールアドレス / ログインID: ${credential.email}\n` +
-              `パスワード: ${credential.password}`
+              `長押しでコピーできます。\n\n` +
+              `メールアドレス / ログインID\n\`\`\`${cleanSecret(credential.email)}\`\`\`\n\n` +
+              `パスワード\n\`\`\`${cleanSecret(credential.password)}\`\`\``
             );
           }
           dmSent = true;
