@@ -284,6 +284,7 @@ async function generateDynamicReview(productName, fallbackReviews) {
 // ==========================================
 const store = new Map();
 const dbBlockedGuilds = new Set(); // DB復元に失敗したサーバーは空データで上書きしない
+const ACHIEVEMENT_COUNTER_BASE = 6236;
 
 function getGuildData(guildId) {
   if (!store.has(guildId)) {
@@ -303,8 +304,8 @@ function getGuildData(guildId) {
         referralReward: 0,
       },
       counts: {
-        manual: 6000,
-        vending: 6000,
+        manual: ACHIEVEMENT_COUNTER_BASE,
+        vending: ACHIEVEMENT_COUNTER_BASE,
       },
       machines: {},
       escrows: {},
@@ -329,9 +330,11 @@ function getGuildData(guildId) {
   if (data.config.vipThreshold === undefined) data.config.vipThreshold = 10;
   if (data.config.vipDiscountRate === undefined) data.config.vipDiscountRate = 0;
   if (data.config.referralReward === undefined) data.config.referralReward = 0;
-  if (!data.counts) data.counts = { manual: 6000, vending: 6000 };
-  if (data.counts.manual === undefined) data.counts.manual = 6000;
-  if (data.counts.vending === undefined) data.counts.vending = 6000;
+  if (!data.counts) data.counts = { manual: ACHIEVEMENT_COUNTER_BASE, vending: ACHIEVEMENT_COUNTER_BASE };
+  if (!Number.isFinite(Number(data.counts.manual))) data.counts.manual = ACHIEVEMENT_COUNTER_BASE;
+  if (!Number.isFinite(Number(data.counts.vending))) data.counts.vending = ACHIEVEMENT_COUNTER_BASE;
+  data.counts.manual = Math.max(ACHIEVEMENT_COUNTER_BASE, Math.floor(Number(data.counts.manual)));
+  data.counts.vending = Math.max(ACHIEVEMENT_COUNTER_BASE, Math.floor(Number(data.counts.vending)));
   if (data.config.achievementChannelId === undefined) {
     data.config.achievementChannelId = null;
   }
@@ -816,8 +819,8 @@ function dashboardEmbed(guild, data) {
     { name: '支払い待ち', value: String(orders.filter(o=>o.state===ORDER_STATES.WAITING_PAYMENT).length), inline: true },
     { name: '納品待ち', value: String(orders.filter(o=>o.state===ORDER_STATES.PAID).length), inline: true },
     { name: '在庫切れ商品', value: out.join('、') || 'なし', inline: false },
-    { name: '手動実績数', value: String(data.counts.manual ?? 6000), inline: true },
-    { name: '自販機実績数', value: String(data.counts.vending ?? 6000), inline: true },
+    { name: '手動実績数', value: String(data.counts.manual ?? ACHIEVEMENT_COUNTER_BASE), inline: true },
+    { name: '自販機実績数', value: String(data.counts.vending ?? ACHIEVEMENT_COUNTER_BASE), inline: true },
   ).setFooter({ text: `${guild.name} | 更新: ${new Date().toLocaleString('ja-JP')}` });
 }
 
@@ -949,7 +952,7 @@ async function bumpAchievementCounter(guild, channel, kind = 'manual') {
   if (!guild || !channel) return;
   const data = getGuildData(guild.id);
   const key = kind === 'vending' ? 'vending' : 'manual';
-  data.counts[key] = (data.counts[key] ?? 6000) + 1;
+  data.counts[key] = Math.max(ACHIEVEMENT_COUNTER_BASE, Number(data.counts[key]) || ACHIEVEMENT_COUNTER_BASE) + 1;
   const nextCount = data.counts[key];
   await saveGuildData(guild);
 
@@ -1511,11 +1514,9 @@ client.once(Events.ClientReady, async c => {
     }
   }
 
-// 6000件への移行をサーバーごとに一度だけ実行
+// 実績カウンターを復元する。既存の数値を下げず、チャンネル名の数値も取り込む。
 for (const guild of c.guilds.cache.values()) {
   const data = getGuildData(guild.id);
-
-  if (data.counter6000Migrated) continue;
 
   const targets = [
     ['manual', data.config.achievementChannelId],
@@ -1527,8 +1528,6 @@ for (const guild of c.guilds.cache.values()) {
 
   try {
     for (const [kind, channelId] of targets) {
-      data.counts[kind] = 6000;
-
       if (!channelId) continue;
 
       const channel = await guild.channels.fetch(channelId);
@@ -1536,17 +1535,24 @@ for (const guild of c.guilds.cache.values()) {
         throw new Error(`チャンネルが見つかりません: ${channelId}`);
       }
 
-      const newName = formatCounterChannelName(channel.name, 6000);
+      const channelCountMatch = channel.name.match(/-(\d+)$/);
+      const channelCount = channelCountMatch ? Number(channelCountMatch[1]) : ACHIEVEMENT_COUNTER_BASE;
+      data.counts[kind] = Math.max(
+        ACHIEVEMENT_COUNTER_BASE,
+        Number(data.counts[kind]) || ACHIEVEMENT_COUNTER_BASE,
+        Number.isFinite(channelCount) ? channelCount : ACHIEVEMENT_COUNTER_BASE,
+      );
+      const newName = formatCounterChannelName(channel.name, data.counts[kind]);
 
       if (channel.name !== newName) {
-        await channel.setName(newName, '実績カウンターの初期データ移行');
+        await channel.setName(newName, '実績カウンターの値を復元');
       }
     }
 
     data.counter6000Migrated = true;
     await saveGuildData(guild);
   } catch (error) {
-    console.error(`[実績6000件への移行失敗] ${guild.name}:`, error);
+    console.error(`[実績カウンター復元失敗] ${guild.name}:`, error);
   }
 }
   const commands = [
