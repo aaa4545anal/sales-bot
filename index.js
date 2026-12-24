@@ -732,6 +732,43 @@ async function deliverOrderToBuyer(guild, order, mode = 'auto') {
       .setStyle(ButtonStyle.Success),
   );
   const content = String(order.reservedContent ?? '');
+  if (mode === 'both') {
+    let dmSent = false;
+    let channelSent = false;
+
+    try {
+      const buyer = await client.users.fetch(order.buyerId);
+      await buyer.send({
+        content: `📦 注文 **${order.id}** の納品データです\n\n${content}`.slice(0, 2000),
+        components: [reviewRow],
+      });
+      dmSent = true;
+    } catch (err) {
+      console.error('支払い認証後のDM納品失敗:', err);
+    }
+
+    try {
+      const orderChannel = order.channelId ? await guild.channels.fetch(order.channelId) : null;
+      if (orderChannel?.isTextBased()) {
+        await orderChannel.send({
+          content: `📦 <@${order.buyerId}> さんの注文 **${order.id}** の納品データです\n\n${content}`.slice(0, 2000),
+          components: [reviewRow],
+        });
+        channelSent = true;
+      }
+    } catch (err) {
+      console.error('支払い認証後のチケット納品失敗:', err);
+    }
+
+    if (!dmSent && !channelSent) {
+      throw new Error('DMと購入チケットの両方への納品に失敗しました');
+    }
+    order.deliveryMethod = dmSent && channelSent
+      ? 'DM・購入チケット両方'
+      : dmSent
+        ? 'DM（チケット送信失敗）'
+        : '購入チケット（DM拒否）';
+  } else {
   try {
     if (mode === 'channel') throw new Error('注文チャンネル納品を選択');
     const buyer = await client.users.fetch(order.buyerId);
@@ -749,6 +786,7 @@ async function deliverOrderToBuyer(guild, order, mode = 'auto') {
       components: [reviewRow],
     });
     order.deliveryMethod = '注文チャンネル（DM拒否）';
+  }
   }
   const data = getGuildData(guild.id);
   const buyerData = getUserData(data, order.buyerId);
@@ -3851,6 +3889,14 @@ client.on(Events.InteractionCreate, async interaction => {
       else if (action === 'order_payment') {
         if (![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) { await interaction.reply({ content: '❌ この注文はすでに認証済み・キャンセル・処理済みです。', flags: MessageFlags.Ephemeral }); return; }
         order.state = ORDER_STATES.PAID;
+        try {
+          await deliverOrderToBuyer(guild, order, 'both');
+          order.state = ORDER_STATES.DELIVERED;
+        } catch (err) {
+          console.error('支払い認証後の自動納品エラー:', err);
+          await interaction.reply({ content: '⚠️ 支払いは認証しましたが、DMと購入チケットへの納品に失敗しました。スタッフが再送してください。', flags: MessageFlags.Ephemeral });
+          return;
+        }
       }
       else if (action === 'order_cancel') { order.state = ORDER_STATES.CANCELLED; order.cancelledAt=new Date().toISOString(); await returnReservedStock(guild, order); }
       else if (action === 'order_refund') { order.state = ORDER_STATES.REFUNDED; }
