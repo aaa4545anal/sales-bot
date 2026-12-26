@@ -621,12 +621,13 @@ function scheduleOrderExpiry(guild, order) {
 
 function buildOrderStaffButtons(order) {
   const rows = [];
-  if (!order.responseStartedAt && ![ORDER_STATES.DELIVERED, ORDER_STATES.CANCELLED, ORDER_STATES.REFUNDED].includes(order.state)) rows.push(new ButtonBuilder().setCustomId(`order_start:${order.id}`).setLabel('🙋 対応を開始').setStyle(ButtonStyle.Secondary));
-  if (order.responseStartedAt && !order.responseCompletedAt) rows.push(new ButtonBuilder().setCustomId(`order_complete:${order.id}`).setLabel('✅ 対応完了').setStyle(ButtonStyle.Secondary));
   if ([ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) {
     rows.push(new ButtonBuilder().setCustomId(`order_payment:${order.id}`).setLabel('✅ 支払いを認証').setStyle(ButtonStyle.Success));
   }
-  if (![ORDER_STATES.DELIVERED, ORDER_STATES.CANCELLED, ORDER_STATES.REFUNDED].includes(order.state)) {
+  if (order.state === ORDER_STATES.PAID) {
+    rows.push(new ButtonBuilder().setCustomId(`order_deliver:${order.id}`).setLabel('📦 納品を再送').setStyle(ButtonStyle.Primary));
+  }
+  if ([ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) {
     rows.push(new ButtonBuilder().setCustomId(`order_cancel:${order.id}`).setLabel('キャンセル').setStyle(ButtonStyle.Danger));
   }
   if (order.state === ORDER_STATES.DELIVERED || order.state === ORDER_STATES.PAID) {
@@ -662,23 +663,7 @@ function buildOrderComponents(order) {
 
   const components = buildOrderStaffButtons(order);
 
-  // ② 認証済み（支払い済み）のときに購入者用の「商品を受け取る」ボタンを出す
-  if (order.state === ORDER_STATES.PAID) {
-    components.unshift(
-      new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId(`order_receive_dm:${order.id}`)
-          .setLabel('📩 DMで受け取る')
-          .setStyle(ButtonStyle.Success),
-        new ButtonBuilder()
-          .setCustomId(`order_receive_channel:${order.id}`)
-          .setLabel('📦 このチャンネルで受け取る')
-          .setStyle(ButtonStyle.Primary),
-      ),
-    );
-  }
-
-  // ③ 受け取り完了（納品済み）のときに「実績レビューを記入する」ボタンを出す
+  // 納品済みのときだけ、購入者に必要な実績レビューを表示する
   if (order.state === ORDER_STATES.DELIVERED) {
     const review = new ButtonBuilder()
       .setCustomId(`open_review_modal:${order.guildId}:${order.buyerId}::${order.id}`)
@@ -724,7 +709,23 @@ function buildOrderEmbed(order) {
     );
 }
 
+function splitDeliveryText(text, maxLength = 1900) {
+  const value = String(text ?? '');
+  if (value.length <= maxLength) return [value];
+  const chunks = [];
+  for (let i = 0; i < value.length; i += maxLength) chunks.push(value.slice(i, i + maxLength));
+  return chunks;
+}
+
+async function sendDeliveryMessages(target, messages, components) {
+  for (let i = 0; i < messages.length; i += 1) {
+    const prefix = messages.length > 1 ? `📦 納品データ（${i + 1}/${messages.length}）\n` : '';
+    await target.send({ content: `${prefix}${messages[i]}`, ...(i === 0 && components ? { components } : {}) });
+  }
+}
+
 async function deliverOrderToBuyer(guild, order, mode = 'auto') {
+  if (order.deliveryCompletedAt) return true;
   const reviewRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`open_review_modal:${guild.id}:${order.buyerId}::${order.id}`)
@@ -732,17 +733,16 @@ async function deliverOrderToBuyer(guild, order, mode = 'auto') {
       .setStyle(ButtonStyle.Success),
   );
   const content = String(order.reservedContent ?? '');
+  const deliveryMessages = splitDeliveryText(`📦 注文 **${order.id}** の納品データです\n\n${content}`);
   if (mode === 'both') {
     let dmSent = false;
     let channelSent = false;
 
     try {
       const buyer = await client.users.fetch(order.buyerId);
-      await buyer.send({
-        content: `📦 注文 **${order.id}** の納品データです\n\n${content}`.slice(0, 2000),
-        components: [reviewRow],
-      });
+      await sendDeliveryMessages(buyer, deliveryMessages, [reviewRow]);
       dmSent = true;
+      order.dmDeliveredAt = new Date().toISOString();
     } catch (err) {
       console.error('支払い認証後のDM納品失敗:', err);
     }
@@ -750,11 +750,10 @@ async function deliverOrderToBuyer(guild, order, mode = 'auto') {
     try {
       const orderChannel = order.channelId ? await guild.channels.fetch(order.channelId) : null;
       if (orderChannel?.isTextBased()) {
-        await orderChannel.send({
-          content: `📦 <@${order.buyerId}> さんの注文 **${order.id}** の納品データです\n\n${content}`.slice(0, 2000),
-          components: [reviewRow],
-        });
+        const channelMessages = splitDeliveryText(`📦 <@${order.buyerId}> さんの注文 **${order.id}** の納品データです\n\n${content}`);
+        await sendDeliveryMessages(orderChannel, channelMessages, [reviewRow]);
         channelSent = true;
+        order.ticketDeliveredAt = new Date().toISOString();
       }
     } catch (err) {
       console.error('支払い認証後のチケット納品失敗:', err);
@@ -763,6 +762,7 @@ async function deliverOrderToBuyer(guild, order, mode = 'auto') {
     if (!dmSent && !channelSent) {
       throw new Error('DMと購入チケットの両方への納品に失敗しました');
     }
+    order.deliveryAttemptedAt = order.deliveryAttemptedAt || new Date().toISOString();
     order.deliveryMethod = dmSent && channelSent
       ? 'DM・購入チケット両方'
       : dmSent
@@ -772,20 +772,17 @@ async function deliverOrderToBuyer(guild, order, mode = 'auto') {
   try {
     if (mode === 'channel') throw new Error('注文チャンネル納品を選択');
     const buyer = await client.users.fetch(order.buyerId);
-    await buyer.send({
-      content: `📦 注文 **${order.id}** の納品データです\n\n${content}`.slice(0, 2000),
-      components: [reviewRow],
-    });
+    await sendDeliveryMessages(buyer, deliveryMessages, [reviewRow]);
+    order.dmDeliveredAt = new Date().toISOString();
   } catch (err) {
     console.error('DM納品失敗:', err);
     if (mode === 'dm') throw err;
     const orderChannel = order.channelId ? await guild.channels.fetch(order.channelId) : null;
     if (!orderChannel?.isTextBased()) throw new Error('DM送信と注文チャンネル納品の両方に失敗しました');
-    await orderChannel.send({
-      content: `⚠️ <@${order.buyerId}> さんのDMを受信できないため、この購入チャンネル内で納品します。\n📦 注文 **${order.id}** の納品データです\n\n${content}`.slice(0, 2000),
-      components: [reviewRow],
-    });
+    const channelMessages = splitDeliveryText(`⚠️ <@${order.buyerId}> さんのDMを受信できないため、この購入チャンネル内で納品します。\n\n${content}`);
+    await sendDeliveryMessages(orderChannel, channelMessages, [reviewRow]);
     order.deliveryMethod = '注文チャンネル（DM拒否）';
+    order.ticketDeliveredAt = new Date().toISOString();
   }
   }
   const data = getGuildData(guild.id);
@@ -793,6 +790,7 @@ async function deliverOrderToBuyer(guild, order, mode = 'auto') {
   buyerData.purchases++;
   order.purchasedAt = new Date().toISOString();
   order.deliveredAt = order.deliveredAt || new Date().toISOString();
+  order.deliveryCompletedAt = new Date().toISOString();
   order.reviewRequired = true; // この更新以降の納品分は実績レビュー必須
   scheduleReviewReminder(guild, order);
   scheduleNoReviewDeliveryRecord(guild, order);
@@ -951,6 +949,24 @@ async function saveGuildData(guild) {
       data.config.dbChannelId = dbChannel.id;
     } catch (e) {
       console.error('DBチャンネル作成失敗:', e);
+      return;
+    }
+  }
+
+  // 起動失敗や復元漏れで空の自販機データを既存バックアップへ上書きしない。
+  if (Object.keys(data.machines || {}).length === 0) {
+    try {
+      const recent = await dbChannel.messages.fetch({ limit: 5 });
+      const previous = recent.find(m => m.author.id === guild.client.user.id && m.attachments.size > 0);
+      if (previous) {
+        const previousJson = await (await fetch(previous.attachments.first().url)).json();
+        if (Object.keys(previousJson?.machines || {}).length > 0) {
+          console.error(`[保存ブロック] ${guild.name}: 現在の自販機データが空のため既存商品を保護しました`);
+          return;
+        }
+      }
+    } catch (e) {
+      console.error(`[保存ブロック] ${guild.name}: 既存自販機データの確認に失敗しました`, e.message);
       return;
     }
   }
@@ -2377,7 +2393,7 @@ client.on(Events.InteractionCreate, async interaction => {
       });
 
       await interaction.reply({
-        content: `📦 **自販機・在庫一覧**\n${sections.join('\n\n')}\n\n※商品を消す場合は \`削除する商品id\` にIDを指定して実行してください。`,
+        content: `📦 **自販機・在庫一覧**\n${sections.join('\n\n')}\n\n※商品を削除する場合は、\`削除する商品\` に商品名を入力してください。`,
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -2477,6 +2493,18 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
+      const activeOrder = Object.values(data.orders || {}).find(o =>
+        o.buyerId === interaction.user.id &&
+        [ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW, ORDER_STATES.PAID].includes(o.state)
+      );
+      if (activeOrder && !isStaffMember(interaction, data)) {
+        await interaction.reply({
+          content: `⚠️ 未完了の注文 **${activeOrder.id}** があります。先にその注文の支払い・納品を完了してください。`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
       const itemId = interaction.values[0];
       const item = machine?.items?.[itemId];
 
@@ -2554,7 +2582,7 @@ client.on(Events.InteractionCreate, async interaction => {
                 : `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n⚠️ 商品の自動納品に失敗しました。スタッフにお問い合わせください。`)
             : `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
               `注文番号 **${orderId}** を発行しました。\n` +
-              `① クーポンがあれば適用 → ② PayPay URLを送信 → ③ スタッフが認証 → ④ 「📦 商品を受け取る」 → ⑤ 実績レビュー記入\n` +
+              `① クーポンがあれば適用 → ② PayPay URLを送信 → ③ スタッフが認証 → ④ DM・購入チケットへ自動納品 → ⑤ 実績レビュー記入\n` +
               `支払い確認期限: <t:${Math.floor(new Date(order.reservationExpiresAt).getTime() / 1000)}:R>`
         )
         .addFields(
@@ -2778,6 +2806,12 @@ client.on(Events.InteractionCreate, async interaction => {
       const reviewText = interaction.fields.getTextInputValue('rev_comment').trim();
       const uploadedFiles = interaction.fields.getUploadedFiles('rev_screenshot');
       const screenshot = uploadedFiles && uploadedFiles.size > 0 ? uploadedFiles.first() : null;
+      const existingReviewOrder = reviewOrderId && !reviewOrderId.startsWith('escrow-') ? gData.orders?.[reviewOrderId] : null;
+      const existingReviewEscrow = escrowChannelId ? gData.escrows?.[escrowChannelId] : null;
+      if (existingReviewOrder?.reviewSubmittedAt || existingReviewEscrow?.achievementPostedAt) {
+        await interaction.reply({ content: '✅ この取引の実績はすでに投稿済みです。', flags: MessageFlags.Ephemeral });
+        return;
+      }
 
       let postChannel = null;
       if (gData.config.achievementChannelId) {
@@ -3889,20 +3923,41 @@ client.on(Events.InteractionCreate, async interaction => {
       else if (action === 'order_payment') {
         if (![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) { await interaction.reply({ content: '❌ この注文はすでに認証済み・キャンセル・処理済みです。', flags: MessageFlags.Ephemeral }); return; }
         order.state = ORDER_STATES.PAID;
+        order.paymentConfirmedAt = new Date().toISOString();
+        await saveGuildData(guild);
         try {
           await deliverOrderToBuyer(guild, order, 'both');
           order.state = ORDER_STATES.DELIVERED;
         } catch (err) {
           console.error('支払い認証後の自動納品エラー:', err);
+          order.updatedAt = new Date().toISOString();
+          await saveGuildData(guild);
           await interaction.reply({ content: '⚠️ 支払いは認証しましたが、DMと購入チケットへの納品に失敗しました。スタッフが再送してください。', flags: MessageFlags.Ephemeral });
           return;
         }
       }
-      else if (action === 'order_cancel') { order.state = ORDER_STATES.CANCELLED; order.cancelledAt=new Date().toISOString(); await returnReservedStock(guild, order); }
-      else if (action === 'order_refund') { order.state = ORDER_STATES.REFUNDED; }
+      else if (action === 'order_cancel') {
+        if (![ORDER_STATES.WAITING_PAYMENT, ORDER_STATES.PAYMENT_REVIEW].includes(order.state)) {
+          await interaction.reply({ content: '❌ 支払い認証後の注文はキャンセルではなく返金処理を使用してください。', flags: MessageFlags.Ephemeral });
+          return;
+        }
+        order.state = ORDER_STATES.CANCELLED;
+        order.cancelledAt = new Date().toISOString();
+        order.cancelledBy = interaction.user.id;
+        await returnReservedStock(guild, order);
+      }
+      else if (action === 'order_refund') {
+        if (![ORDER_STATES.PAID, ORDER_STATES.DELIVERED].includes(order.state)) {
+          await interaction.reply({ content: '❌ 現在の注文状態では返金済みに変更できません。', flags: MessageFlags.Ephemeral });
+          return;
+        }
+        order.state = ORDER_STATES.REFUNDED;
+        order.refundedAt = new Date().toISOString();
+        order.refundedBy = interaction.user.id;
+      }
       else if (action === 'order_deliver') {
         if (order.state !== ORDER_STATES.PAID) { await interaction.reply({content:'❌ 先に支払いの認証を行ってください。', flags: MessageFlags.Ephemeral}); return; }
-        try { await deliverOrderToBuyer(guild, order); order.state = ORDER_STATES.DELIVERED; }
+        try { await deliverOrderToBuyer(guild, order, 'both'); order.state = ORDER_STATES.DELIVERED; }
         catch (err) { console.error('手動納品エラー:', err); await interaction.reply({content:'⚠️ DM送信に失敗しました。購入者のDM設定を確認してください。', flags: MessageFlags.Ephemeral}); return; }
       } else { await interaction.reply({content:'❌ 未対応の操作です。', flags: MessageFlags.Ephemeral}); return; }
       order.handledBy = interaction.user.id; order.updatedAt = new Date().toISOString();
@@ -3912,7 +3967,7 @@ client.on(Events.InteractionCreate, async interaction => {
           const orderChannel = await guild.channels.fetch(order.channelId);
           if (orderChannel?.isTextBased()) {
             await orderChannel.send({
-              content: `✅ <@${order.buyerId}> お支払いの認証が完了しました！\n下の **「📦 商品を受け取る（購入者）」** ボタンを押して商品を受け取ってください。`,
+              content: `✅ <@${order.buyerId}> お支払いの認証と自動納品が完了しました。\nDMとこの購入チケットの両方に納品データを送信しています。下のボタンから実績レビューをお願いします。`,
               embeds: [buildOrderEmbed(order)],
               components: [
                 ...buildOrderComponents(order),
@@ -3925,7 +3980,7 @@ client.on(Events.InteractionCreate, async interaction => {
         } catch {}
       }
       await sendLog(guild, `🧾 注文状態変更 | **${order.id}** | ${before} → **${order.state}** | 操作スタッフ: <@${interaction.user.id}> | 時刻: <t:${Math.floor(Date.now()/1000)}:f>`);
-      if (action === 'order_payment' && interaction.channelId !== order.channelId) await interaction.update({ content: `✅ 注文 **${order.id}** の支払いを認証しました（購入者の「商品を受け取る」待ち）。`, embeds: [], components: [] });
+      if (action === 'order_payment' && interaction.channelId !== order.channelId) await interaction.update({ content: `✅ 注文 **${order.id}** の支払い認証と自動納品が完了しました。DMと購入チケットの両方へ送信済みです。`, embeds: [], components: [] });
       else await interaction.update({ embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) });
       return;
     }
