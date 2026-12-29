@@ -682,7 +682,7 @@ function buildOrderBuyerRow(order) {
       .setLabel('💴 PayPay URLを送る（購入者）')
       .setStyle(ButtonStyle.Primary),
   ];
-  if (order.state === ORDER_STATES.WAITING_PAYMENT && !order.pointsAppliedAt && normalizePoints(order.pointsBefore ?? 0) > 0) {
+  if (order.state === ORDER_STATES.WAITING_PAYMENT && !order.pointsAppliedAt) {
     buttons.unshift(new ButtonBuilder()
       .setCustomId(`order_points_pay:${order.id}`)
       .setLabel(`🪙 ポイントを使う（${normalizePoints(order.pointsBefore ?? 0)}pt）`)
