@@ -3935,6 +3935,7 @@ client.on(Events.InteractionCreate, async interaction => {
         await interaction.reply({ content: '🪙 利用できるポイントがありません。', flags: MessageFlags.Ephemeral });
         return;
       }
+      await interaction.deferUpdate();
       buyer.points -= usable;
       buyer.pointsSpent += usable;
       order.pointsUsed = usable;
@@ -3952,13 +3953,13 @@ client.on(Events.InteractionCreate, async interaction => {
           await saveGuildData(guild);
         } catch (err) {
           console.error('ポイント全額決済後の自動納品エラー:', err);
-          await interaction.reply({ content: '⚠️ ポイント決済は完了しましたが、納品に失敗しました。スタッフへ連絡してください。', flags: MessageFlags.Ephemeral });
+          await interaction.editReply({ content: '⚠️ ポイント決済は完了しましたが、納品に失敗しました。スタッフへ連絡してください。', embeds: [buildOrderEmbed(order)], components: buildOrderComponents(order) });
           return;
         }
-        await interaction.update({ content: `✅ ポイント **${usable} pt** で全額支払いました。DMと購入チケットへ納品しました。`, embeds: [buildOrderEmbed(order)], components: [...buildOrderComponents(order), new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger))] });
+        await interaction.editReply({ content: `✅ ポイント **${usable} pt** で全額支払いました。DMと購入チケットへ納品しました。`, embeds: [buildOrderEmbed(order)], components: [...buildOrderComponents(order), new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger))] });
       } else {
         await saveGuildData(guild);
-        await interaction.update({ content: `🪙 **${usable} pt** を利用しました。残り **${order.amount}円** はPayPayでお支払いください。`, embeds: [buildOrderEmbed(order)], components: [buildOrderBuyerRow(order), ...buildOrderComponents(order), new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger))] });
+        await interaction.editReply({ content: `🪙 **${usable} pt** を利用しました。残り **${order.amount}円** はPayPayでお支払いください。`, embeds: [buildOrderEmbed(order)], components: [buildOrderBuyerRow(order), ...buildOrderComponents(order), new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger))] });
       }
       return;
     }
