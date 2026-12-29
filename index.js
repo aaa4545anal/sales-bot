@@ -682,7 +682,7 @@ function buildOrderBuyerRow(order) {
       .setLabel('💴 PayPay URLを送る（購入者）')
       .setStyle(ButtonStyle.Primary),
   ];
-  if (order.state === ORDER_STATES.WAITING_PAYMENT && !order.pointsAppliedAt) {
+  if (order.state === ORDER_STATES.WAITING_PAYMENT && !order.pointsAppliedAt && !order.pointOnly) {
     buttons.unshift(new ButtonBuilder()
       .setCustomId(`order_points_pay:${order.id}`)
       .setLabel(`🪙 ポイントを使う（${normalizePoints(order.pointsBefore ?? 0)}pt）`)
@@ -801,7 +801,7 @@ async function deliverOrderToBuyer(guild, order, mode = 'auto') {
   order.deliveredAt = order.deliveredAt || new Date().toISOString();
   order.deliveryCompletedAt = new Date().toISOString();
   if (!order.pointsAwardedAt) {
-    const earned = pointsForPurchase(order.originalAmount ?? order.itemPrice ?? order.amount);
+    const earned = normalizePoints(order.pointsEarned ?? pointsForPurchase(order.originalAmount ?? order.itemPrice ?? order.amount));
     order.pointsEarned = earned;
     if (earned > 0) {
       buyerData.points += earned;
@@ -1373,7 +1373,7 @@ function isItemAvailable(item) {
 function buildVendingPayload(guild, machine) {
   const items = Object.values(machine.items || {});
 
-  const intro = `${machine.desc || '購入したい商品を下のメニューから選択してください。'}${machine.pointOnly ? '\n🪙 この自販機の商品価格はポイントです。購入時にポイント利用ボタンが表示されます。' : ''}`;
+  const intro = `${machine.desc || '購入したい商品を下のメニューから選択してください。'}${machine.pointOnly ? '\n🪙 この自販機は、表示価格を支払うと設定されたポイントが付与されます。' : ''}`;
   const itemBlocks =
     items.length === 0
       ? '現在販売中の商品はありません。'
@@ -1386,11 +1386,12 @@ function buildVendingPayload(guild, machine) {
                 : stockCount > 0
                   ? `${stockCount}個`
                   : '売り切れ';
-            const priceLabel = `${item.price.toLocaleString('ja-JP')}${machine.pointOnly ? 'pt' : '円'}`;
+            const priceLabel = `${item.price.toLocaleString('ja-JP')}円`;
+            const rewardLabel = machine.pointOnly ? `\n付与ポイント: ${normalizePoints(item.rewardPoints)}pt` : '';
             const maxBuy = item.maxBuy || 1;
             return (
               `**${item.name}**\n` +
-              `\`\`\`\n価格: ${priceLabel} | 在庫: ${stockLabel}\nオプション数: 0個  最大購入: ${maxBuy}個\n${productInfo(item)}\n\`\`\`` +
+              `\`\`\`\n価格: ${priceLabel}${rewardLabel} | 在庫: ${stockLabel}\nオプション数: 0個  最大購入: ${maxBuy}個\n${productInfo(item)}\n\`\`\`` +
               (item.imageUrl ? `\n[🖼️ 商品画像を表示](${item.imageUrl})` : '')
             );
           })
@@ -1412,7 +1413,7 @@ function buildVendingPayload(guild, machine) {
     .setPlaceholder('商品を選択してください')
     .addOptions(
       availableItems.slice(0, 25).map(item => ({
-        label: `${item.name}（${item.price.toLocaleString('ja-JP')}${machine.pointOnly ? 'pt' : '円'}）`.slice(0, 100),
+        label: `${item.name}（${item.price.toLocaleString('ja-JP')}円 / ${machine.pointOnly ? `${normalizePoints(item.rewardPoints)}pt付与` : '通常販売'}）`.slice(0, 100),
         description: `在庫: ${item.infinite ? '無限' : `${item.stocks.length}個`} | 最大購入: ${item.maxBuy || 1}個`.slice(0, 100),
         value: item.id,
       }))
@@ -2293,7 +2294,7 @@ client.on(Events.InteractionCreate, async interaction => {
       const id = `vm_${Date.now().toString(36)}`;
       data.machines[id] = { id, name, desc, items: {}, panels: [], pointOnly: true, paymentMode: 'points' };
       await saveGuildData(guild);
-      await interaction.reply({ content: `✅ ポイント専用自販機「**${name}**」を作成しました！\n\`/自販機商品追加 自販機:${name}\` で商品を追加し、\`/自販機設置 自販機:${name}\` で設置できます。\n商品価格はポイント数として扱われます。`, flags: MessageFlags.Ephemeral });
+      await interaction.reply({ content: `✅ ポイント販売自販機「**${name}**」を作成しました！\n\`/自販機商品追加 自販機:${name}\` で商品を追加すると、価格（円）と購入時の付与ポイントを設定できます。\nその後、\`/自販機設置 自販機:${name}\` で設置してください。`, flags: MessageFlags.Ephemeral });
       return;
     }
 
@@ -2369,9 +2370,9 @@ client.on(Events.InteractionCreate, async interaction => {
         new ActionRowBuilder().addComponents(
           new TextInputBuilder()
             .setCustomId('item_desc')
-            .setLabel('最大購入数（省略で1）')
+            .setLabel(machine.pointOnly ? '購入時に付与するポイント数（必須）' : '最大購入数（省略で1）')
             .setStyle(TextInputStyle.Short)
-            .setPlaceholder('例: 1')
+            .setPlaceholder(machine.pointOnly ? '例: 100' : '例: 1')
             .setRequired(false)
         ),
         new ActionRowBuilder().addComponents(
@@ -2612,8 +2613,8 @@ client.on(Events.InteractionCreate, async interaction => {
         discount: vipDiscount, couponCode: null, responseStartedAt: null, responseCompletedAt: null,
         reservationExpiresAt: new Date(Date.now() + RESERVATION_TIMEOUT_MS).toISOString(), stockReturned: false,
         originalAmount: item.price, itemPrice: item.price, pointsBefore: normalizePoints(buyerData.points), pointsUsed: 0,
-        pointsEarned: pointsForPurchase(item.price), pointsAppliedAt: null, pointsAwardedAt: null,
-        paymentMethod: item.price === 0 ? '無料' : machine.pointOnly ? 'ポイント優先' : 'PayPay', pointOnly: Boolean(machine.pointOnly),
+        pointsEarned: machine.pointOnly ? normalizePoints(item.rewardPoints) : pointsForPurchase(item.price), pointsAppliedAt: null, pointsAwardedAt: null,
+        paymentMethod: item.price === 0 ? '無料' : 'PayPay', pointOnly: Boolean(machine.pointOnly),
       };
       data.orders[orderId] = order;
       await saveGuildData(guild);
@@ -2668,17 +2669,17 @@ client.on(Events.InteractionCreate, async interaction => {
                 : `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n⚠️ 商品の自動納品に失敗しました。スタッフにお問い合わせください。`)
             : `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
               `注文番号 **${orderId}** を発行しました。\n` +
-              `① クーポンがあれば適用 → ② ポイント利用（任意） → ③ 残額があればPayPay URLを送信 → ④ スタッフが認証 → ⑤ DM・購入チケットへ自動納品 → ⑥ 実績レビュー記入\n` +
-              `🪙 購入時ポイント: **${normalizePoints(buyerData.points)} pt**（商品価格の50%を納品完了後に付与）\n` +
+              `${machine.pointOnly ? '① PayPay URLを送信 → ② スタッフが認証 → ③ ポイントを自動付与' : '① クーポンがあれば適用 → ② ポイント利用（任意） → ③ 残額があればPayPay URLを送信 → ④ スタッフが認証 → ⑤ DM・購入チケットへ自動納品 → ⑥ 実績レビュー記入'}\n` +
+              `🪙 現在ポイント: **${normalizePoints(buyerData.points)} pt** / 購入後付与: **${order.pointsEarned} pt**${machine.pointOnly ? '（設定値）' : '（商品価格の50%）'}\n` +
               `支払い確認期限: <t:${Math.floor(new Date(order.reservationExpiresAt).getTime() / 1000)}:R>`
         )
         .addFields(
           { name: '自販機', value: machine.name, inline: true },
           { name: '購入商品', value: item.name, inline: true },
-          { name: 'お支払い金額', value: `**${order.amount.toLocaleString('ja-JP')}${machine.pointOnly ? 'pt' : '円'}**`, inline: true },
+          { name: 'お支払い金額', value: `**${order.amount.toLocaleString('ja-JP')}円**`, inline: true },
           { name: '保有ポイント', value: `**${normalizePoints(buyerData.points)} pt**`, inline: true },
-          { name: 'ポイント利用', value: '購入者がボタンで選択', inline: true },
-          { name: '購入時付与予定', value: `**${order.pointsEarned} pt**（商品価格の50%）`, inline: true },
+          { name: 'ポイント利用', value: machine.pointOnly ? 'この自販機では利用不可' : '購入者がボタンで選択', inline: true },
+          { name: '購入時付与予定', value: `**${order.pointsEarned} pt**${machine.pointOnly ? '（設定値）' : '（商品価格の50%）'}`, inline: true },
           { name: '現在在庫', value: item.infinite ? '♾️ 無限' : `${item.stocks.length}個`, inline: true },
           { name: '注文状態', value: order.state, inline: true },
           { name: '商品情報', value: productInfo(item).slice(0, 1024) || '商品説明はありません。', inline: false },
@@ -3313,7 +3314,9 @@ client.on(Events.InteractionCreate, async interaction => {
       const price = Math.max(0, parseInt(interaction.fields.getTextInputValue('item_price').replace(/[^0-9]/g, ''), 10) || 0);
       const infRaw = (interaction.fields.getTextInputValue('item_infinite') || '').trim().toLowerCase();
       const isInfinite = ['無限', '無制限', 'inf', 'infinite', 'true', '1'].includes(infRaw);
-      const maxBuy = Math.max(1, parseInt((interaction.fields.getTextInputValue('item_desc') || '1').replace(/[^0-9]/g, ''), 10) || 1);
+      const configuredValue = Math.max(0, parseInt((interaction.fields.getTextInputValue('item_desc') || '1').replace(/[^0-9]/g, ''), 10) || 0);
+      const maxBuy = machine.pointOnly ? 1 : Math.max(1, configuredValue || 1);
+      const rewardPoints = machine.pointOnly ? configuredValue : 0;
       const rawStocks = interaction.fields.getTextInputValue('item_stocks').trim();
 
       const newStocks = isInfinite
@@ -3324,6 +3327,7 @@ client.on(Events.InteractionCreate, async interaction => {
       let existing = Object.values(machine.items).find(i => i.name === name);
       if (existing) {
         existing.price = price;
+        if (machine.pointOnly) existing.rewardPoints = rewardPoints;
         existing.infinite = isInfinite;
         existing.maxBuy = maxBuy;
         if (isInfinite) {
@@ -3333,7 +3337,7 @@ client.on(Events.InteractionCreate, async interaction => {
         }
       } else {
         const id = `item_${Date.now().toString(36)}`;
-        machine.items[id] = { id, name, price, desc: '', maxBuy, stocks: newStocks, infinite: isInfinite };
+        machine.items[id] = { id, name, price, desc: '', maxBuy, rewardPoints, stocks: newStocks, infinite: isInfinite };
         existing = machine.items[id];
       }
 
@@ -3342,8 +3346,8 @@ client.on(Events.InteractionCreate, async interaction => {
 
       await interaction.reply({
         content: isInfinite
-          ? `✅ 「**${machine.name}**」に **${existing.name}** を **♾️ 無限在庫モード** で登録しました！（価格: ${existing.price}円）`
-          : `✅ 「**${machine.name}**」の **${existing.name}** に在庫を **${newStocks.length}個** 追加しました！（合計在庫: **${existing.stocks.length}個** / 価格: ${existing.price}円）`,
+          ? `✅ 「**${machine.name}**」に **${existing.name}** を **♾️ 無限在庫モード** で登録しました！（価格: ${existing.price}円${machine.pointOnly ? ` / 付与: ${existing.rewardPoints}pt` : ''}）`
+          : `✅ 「**${machine.name}**」の **${existing.name}** に在庫を **${newStocks.length}個** 追加しました！（合計在庫: **${existing.stocks.length}個** / 価格: ${existing.price}円${machine.pointOnly ? ` / 付与: ${existing.rewardPoints}pt` : ''}）`,
         flags: MessageFlags.Ephemeral,
       });
       return;
