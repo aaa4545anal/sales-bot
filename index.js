@@ -682,6 +682,12 @@ function buildOrderBuyerRow(order) {
       .setLabel('💴 PayPay URLを送る（購入者）')
       .setStyle(ButtonStyle.Primary),
   ];
+  if (order.state === ORDER_STATES.WAITING_PAYMENT && !order.pointsAppliedAt && normalizePoints(order.pointsBefore ?? 0) > 0) {
+    buttons.unshift(new ButtonBuilder()
+      .setCustomId(`order_points_pay:${order.id}`)
+      .setLabel(`🪙 ポイントを使う（${normalizePoints(order.pointsBefore ?? 0)}pt）`)
+      .setStyle(ButtonStyle.Success));
+  }
   if (order.state === ORDER_STATES.WAITING_PAYMENT && !order.couponCode) {
     buttons.push(
       new ButtonBuilder()
@@ -704,6 +710,9 @@ function buildOrderEmbed(order) {
       { name: '商品', value: order.productName, inline: true },
       { name: '金額', value: priceValue, inline: true },
       { name: '状態', value: order.state, inline: true },
+      { name: 'ポイント残高（購入時）', value: `${normalizePoints(order.pointsBefore ?? 0)} pt`, inline: true },
+      { name: '今回利用ポイント', value: `${normalizePoints(order.pointsUsed ?? 0)} pt`, inline: true },
+      { name: '今回獲得ポイント', value: `${normalizePoints(order.pointsEarned ?? pointsForPurchase(order.originalAmount ?? order.amount))} pt`, inline: true },
       { name: '購入日時', value: `<t:${Math.floor(new Date(order.createdAt).getTime() / 1000)}:f>`, inline: true },
       { name: '担当スタッフ', value: order.handledBy ? `<@${order.handledBy}>` : '未対応', inline: true },
     );
@@ -791,6 +800,15 @@ async function deliverOrderToBuyer(guild, order, mode = 'auto') {
   order.purchasedAt = new Date().toISOString();
   order.deliveredAt = order.deliveredAt || new Date().toISOString();
   order.deliveryCompletedAt = new Date().toISOString();
+  if (!order.pointsAwardedAt) {
+    const earned = pointsForPurchase(order.originalAmount ?? order.itemPrice ?? order.amount);
+    order.pointsEarned = earned;
+    if (earned > 0) {
+      buyerData.points += earned;
+      buyerData.pointsEarned += earned;
+    }
+    order.pointsAwardedAt = new Date().toISOString();
+  }
   order.reviewRequired = true; // この更新以降の納品分は実績レビュー必須
   scheduleReviewReminder(guild, order);
   scheduleNoReviewDeliveryRecord(guild, order);
@@ -804,11 +822,22 @@ async function deliverOrderToBuyer(guild, order, mode = 'auto') {
 }
 
 function getUserData(data, userId) {
-  if (!data.users[userId]) data.users[userId] = { purchases: 0, referralCode: `REF-${userId.slice(-6)}`, referredBy: null, referrals: [], couponUses: {} };
+  if (!data.users[userId]) data.users[userId] = { purchases: 0, points: 0, pointsEarned: 0, pointsSpent: 0, referralCode: `REF-${userId.slice(-6)}`, referredBy: null, referrals: [], couponUses: {} };
   const user = data.users[userId];
+  if (!Number.isFinite(Number(user.points))) user.points = 0;
+  if (!Number.isFinite(Number(user.pointsEarned))) user.pointsEarned = 0;
+  if (!Number.isFinite(Number(user.pointsSpent))) user.pointsSpent = 0;
   if (!user.couponUses) user.couponUses = {};
   if (!user.referrals) user.referrals = [];
   return user;
+}
+
+function normalizePoints(value) {
+  return Math.max(0, Math.floor(Number(value) || 0));
+}
+
+function pointsForPurchase(amount) {
+  return Math.floor(Math.max(0, Number(amount) || 0) * 0.5);
 }
 
 function isBlacklisted(data, userId) { return Boolean(data.blacklist[userId]); }
@@ -1344,7 +1373,7 @@ function isItemAvailable(item) {
 function buildVendingPayload(guild, machine) {
   const items = Object.values(machine.items || {});
 
-  const intro = machine.desc || '購入したい商品を下のメニューから選択してください。';
+  const intro = `${machine.desc || '購入したい商品を下のメニューから選択してください。'}${machine.pointOnly ? '\n🪙 この自販機の商品価格はポイントです。購入時にポイント利用ボタンが表示されます。' : ''}`;
   const itemBlocks =
     items.length === 0
       ? '現在販売中の商品はありません。'
@@ -1357,7 +1386,7 @@ function buildVendingPayload(guild, machine) {
                 : stockCount > 0
                   ? `${stockCount}個`
                   : '売り切れ';
-            const priceLabel = `${item.price.toLocaleString('ja-JP')}円`;
+            const priceLabel = `${item.price.toLocaleString('ja-JP')}${machine.pointOnly ? 'pt' : '円'}`;
             const maxBuy = item.maxBuy || 1;
             return (
               `**${item.name}**\n` +
@@ -1383,7 +1412,7 @@ function buildVendingPayload(guild, machine) {
     .setPlaceholder('商品を選択してください')
     .addOptions(
       availableItems.slice(0, 25).map(item => ({
-        label: `${item.name}（${item.price.toLocaleString('ja-JP')}円）`.slice(0, 100),
+        label: `${item.name}（${item.price.toLocaleString('ja-JP')}${machine.pointOnly ? 'pt' : '円'}）`.slice(0, 100),
         description: `在庫: ${item.infinite ? '無限' : `${item.stocks.length}個`} | 最大購入: ${item.maxBuy || 1}個`.slice(0, 100),
         value: item.id,
       }))
@@ -1767,6 +1796,22 @@ for (const guild of c.guilds.cache.values()) {
       .addStringOption(o => o.setName('自販機名').setDescription('例: 自販機 / サブスク自販機').setRequired(true))
       .addStringOption(o => o.setName('説明').setDescription('パネルに表示する説明文（省略可）').setRequired(false)),
     new SlashCommandBuilder()
+      .setName('ポイント自販機作成')
+      .setDescription('ポイントで購入する専用自販機を新規作成します')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o => o.setName('自販機名').setDescription('ポイント販売自販機の名前').setRequired(true))
+      .addStringOption(o => o.setName('説明').setDescription('パネルに表示する説明文（省略可）').setRequired(false)),
+    new SlashCommandBuilder()
+      .setName('ポイント付与')
+      .setDescription('指定ユーザーへポイントを付与します')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addUserOption(o => o.setName('ユーザー').setDescription('対象ユーザー').setRequired(true))
+      .addIntegerOption(o => o.setName('ポイント').setDescription('付与するポイント数').setMinValue(1).setRequired(true))
+      .addStringOption(o => o.setName('理由').setDescription('付与理由（省略可）').setRequired(false)),
+    new SlashCommandBuilder()
+      .setName('ポイント確認')
+      .setDescription('自分の現在ポイントを確認します'),
+    new SlashCommandBuilder()
       .setName('自販機画像設定')
       .setDescription('自販機パネルに表示する画像を設定します')
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
@@ -1996,6 +2041,30 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
 
+    if (cmd === 'ポイント確認') {
+      const user = getUserData(data, interaction.user.id);
+      await saveGuildData(guild);
+      await interaction.reply({ content: `🪙 <@${interaction.user.id}> さんの現在ポイント: **${normalizePoints(user.points)} pt**`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (cmd === 'ポイント付与') {
+      if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) {
+        await interaction.reply({ content: '❌ 管理者専用です。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const target = interaction.options.getUser('ユーザー', true);
+      const amount = normalizePoints(interaction.options.getInteger('ポイント', true));
+      const reason = interaction.options.getString('理由')?.trim() || '管理者による付与';
+      const user = getUserData(data, target.id);
+      user.points += amount;
+      user.pointsEarned += amount;
+      await saveGuildData(guild);
+      await sendLog(guild, `🪙 ポイント付与 | 対象: <@${target.id}> | ${amount} pt | 実行者: <@${interaction.user.id}> | 理由: ${reason}`);
+      await interaction.reply({ content: `✅ <@${target.id}> に **${amount} pt** を付与しました。現在残高: **${user.points} pt**`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+
     if (cmd === '売上') {
       if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) { await interaction.reply({content:'❌ 管理者専用です。', flags: MessageFlags.Ephemeral}); return; }
       const period = interaction.options.getString('期間');
@@ -2211,6 +2280,20 @@ client.on(Events.InteractionCreate, async interaction => {
         content: `✅ 新しい自動販売機「**${name}**」を作成しました！\n続けて \`/自販機商品追加 自販機:${name}\` で商品を追加し、\`/自販機設置 自販機:${name}\` でチャンネルに設置できます。`,
         flags: MessageFlags.Ephemeral,
       });
+      return;
+    }
+
+    if (cmd === 'ポイント自販機作成') {
+      const name = interaction.options.getString('自販機名', true).trim();
+      const desc = interaction.options.getString('説明')?.trim() || 'ポイントで購入できる専用自販機です。';
+      if (Object.values(data.machines).some(m => m.name === name)) {
+        await interaction.reply({ content: `⚠️ 「**${name}**」という自販機はすでに存在します。`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const id = `vm_${Date.now().toString(36)}`;
+      data.machines[id] = { id, name, desc, items: {}, panels: [], pointOnly: true, paymentMode: 'points' };
+      await saveGuildData(guild);
+      await interaction.reply({ content: `✅ ポイント専用自販機「**${name}**」を作成しました！\n\`/自販機商品追加 自販機:${name}\` で商品を追加し、\`/自販機設置 自販機:${name}\` で設置できます。\n商品価格はポイント数として扱われます。`, flags: MessageFlags.Ephemeral });
       return;
     }
 
@@ -2528,6 +2611,9 @@ client.on(Events.InteractionCreate, async interaction => {
         state: item.price === 0 ? ORDER_STATES.PAID : ORDER_STATES.WAITING_PAYMENT, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
         discount: vipDiscount, couponCode: null, responseStartedAt: null, responseCompletedAt: null,
         reservationExpiresAt: new Date(Date.now() + RESERVATION_TIMEOUT_MS).toISOString(), stockReturned: false,
+        originalAmount: item.price, itemPrice: item.price, pointsBefore: normalizePoints(buyerData.points), pointsUsed: 0,
+        pointsEarned: pointsForPurchase(item.price), pointsAppliedAt: null, pointsAwardedAt: null,
+        paymentMethod: item.price === 0 ? '無料' : machine.pointOnly ? 'ポイント優先' : 'PayPay', pointOnly: Boolean(machine.pointOnly),
       };
       data.orders[orderId] = order;
       await saveGuildData(guild);
@@ -2582,13 +2668,17 @@ client.on(Events.InteractionCreate, async interaction => {
                 : `<@${interaction.user.id}> さん、ご利用ありがとうございます！\n⚠️ 商品の自動納品に失敗しました。スタッフにお問い合わせください。`)
             : `<@${interaction.user.id}> さん、ご購入ありがとうございます！\n` +
               `注文番号 **${orderId}** を発行しました。\n` +
-              `① クーポンがあれば適用 → ② PayPay URLを送信 → ③ スタッフが認証 → ④ DM・購入チケットへ自動納品 → ⑤ 実績レビュー記入\n` +
+              `① クーポンがあれば適用 → ② ポイント利用（任意） → ③ 残額があればPayPay URLを送信 → ④ スタッフが認証 → ⑤ DM・購入チケットへ自動納品 → ⑥ 実績レビュー記入\n` +
+              `🪙 購入時ポイント: **${normalizePoints(buyerData.points)} pt**（商品価格の50%を納品完了後に付与）\n` +
               `支払い確認期限: <t:${Math.floor(new Date(order.reservationExpiresAt).getTime() / 1000)}:R>`
         )
         .addFields(
           { name: '自販機', value: machine.name, inline: true },
           { name: '購入商品', value: item.name, inline: true },
-          { name: 'お支払い金額', value: `**${order.amount.toLocaleString('ja-JP')}円**`, inline: true },
+          { name: 'お支払い金額', value: `**${order.amount.toLocaleString('ja-JP')}${machine.pointOnly ? 'pt' : '円'}**`, inline: true },
+          { name: '保有ポイント', value: `**${normalizePoints(buyerData.points)} pt**`, inline: true },
+          { name: 'ポイント利用', value: '購入者がボタンで選択', inline: true },
+          { name: '購入時付与予定', value: `**${order.pointsEarned} pt**（商品価格の50%）`, inline: true },
           { name: '現在在庫', value: item.infinite ? '♾️ 無限' : `${item.stocks.length}個`, inline: true },
           { name: '注文状態', value: order.state, inline: true },
           { name: '商品情報', value: productInfo(item).slice(0, 1024) || '商品説明はありません。', inline: false },
@@ -2605,7 +2695,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
       const staffPing = data.config.staffRoleId ? `<@&${data.config.staffRoleId}>` : '';
       await ch.send({ content: `${staffPing} <@${interaction.user.id}>`, embeds: [embed], components: orderComponents });
-      await interaction.editReply({ content: `✅ 専用購入チャンネルを作成しました → <#${ch.id}>` });
+      await interaction.editReply({ content: `✅ 専用購入チャンネルを作成しました → <#${ch.id}>\n🪙 購入前の現在ポイント: **${normalizePoints(buyerData.points)} pt**` });
       return;
     }
   }
@@ -3820,6 +3910,51 @@ client.on(Events.InteractionCreate, async interaction => {
         await interaction.reply({ content: `👑 <@${targetUserId}> さんに <@&${data.config.buyerRoleId}> を付与しました！` });
       } catch {
         await interaction.reply({ content: '❌ ロール付与に失敗しました（Botのロール順位を確認してください）。', flags: MessageFlags.Ephemeral });
+      }
+      return;
+    }
+
+    if (interaction.customId.startsWith('order_points_pay:')) {
+      const orderId = interaction.customId.split(':')[1];
+      const order = data.orders[orderId];
+      if (!order || order.buyerId !== interaction.user.id) {
+        await interaction.reply({ content: '❌ この注文の購入者だけがポイントを利用できます。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (order.state !== ORDER_STATES.WAITING_PAYMENT || order.pointsAppliedAt) {
+        await interaction.reply({ content: '❌ この注文ではポイントを利用できません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const buyer = getUserData(data, interaction.user.id);
+      const usable = Math.min(normalizePoints(buyer.points), Math.max(0, Number(order.amount) || 0));
+      if (usable <= 0) {
+        await interaction.reply({ content: '🪙 利用できるポイントがありません。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      buyer.points -= usable;
+      buyer.pointsSpent += usable;
+      order.pointsUsed = usable;
+      order.pointsAppliedAt = new Date().toISOString();
+      order.amount = Math.max(0, Number(order.amount) - usable);
+      order.paymentMethod = order.amount === 0 ? 'ポイント全額' : 'ポイント＋PayPay';
+      order.updatedAt = new Date().toISOString();
+      if (order.amount === 0) {
+        order.state = ORDER_STATES.PAID;
+        order.paymentConfirmedAt = new Date().toISOString();
+        await saveGuildData(guild);
+        try {
+          await deliverOrderToBuyer(guild, order, 'both');
+          order.state = ORDER_STATES.DELIVERED;
+          await saveGuildData(guild);
+        } catch (err) {
+          console.error('ポイント全額決済後の自動納品エラー:', err);
+          await interaction.reply({ content: '⚠️ ポイント決済は完了しましたが、納品に失敗しました。スタッフへ連絡してください。', flags: MessageFlags.Ephemeral });
+          return;
+        }
+        await interaction.update({ content: `✅ ポイント **${usable} pt** で全額支払いました。DMと購入チケットへ納品しました。`, embeds: [buildOrderEmbed(order)], components: [...buildOrderComponents(order), new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger))] });
+      } else {
+        await saveGuildData(guild);
+        await interaction.update({ content: `🪙 **${usable} pt** を利用しました。残り **${order.amount}円** はPayPayでお支払いください。`, embeds: [buildOrderEmbed(order)], components: [buildOrderBuyerRow(order), ...buildOrderComponents(order), new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('🗑️ チケットを削除').setStyle(ButtonStyle.Danger))] });
       }
       return;
     }
